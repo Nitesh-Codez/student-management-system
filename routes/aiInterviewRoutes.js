@@ -48,7 +48,7 @@ router.get(
     bindHandler(aiInterview.getInterviewReport, "getInterviewReport")
 );
 
-// Viva Email Verification (Send + Verify OTP)
+// Viva Email Verification (Send + Verify OTP)//
 router.post(
     "/email-verification",
     bindHandler(aiInterview.vivaEmailVerification, "vivaEmailVerification")

@@ -1050,137 +1050,122 @@ exports.getNextQuestion = async (req, res) => {
 // POST /api/student/viva/attempt/:attemptId/submit
 // ======================================================
 
+// ======================================================
+// 5. COMPLETE VIVA
+// POST /api/student/viva/attempt/:attemptId/submit
+// ======================================================
+
 exports.completeViva = async (req, res) => {
     let client;
 
     try {
-        const studentId =
-            req.user?.id ||
-            req.user?.studentId ||
-            req.user?.student_id ||
-            req.body?.student_id ||
-            req.body?.studentId ||
-            null;
+        const studentId = getStudentId(req);
+        const attemptId = Number(req.params.attemptId);
 
-        if (!studentId) {
-            return res.status(401).json({
+        if (
+            !studentId ||
+            !Number.isInteger(attemptId) ||
+            attemptId <= 0
+        ) {
+            return res.status(400).json({
                 success: false,
-                message: "Student ID is required to submit viva",
+                message: "Invalid student or attempt ID"
             });
         }
-
-        const paramAttemptId = req.params?.attemptId;
-        const vivaId = req.body?.viva_id ?? req.body?.vivaId ?? null;
-
-        const rawQa = Array.isArray(req.body?.qa)
-            ? req.body.qa
-            : Array.isArray(req.body?.answers)
-            ? req.body.answers
-            : [];
-
-        const normalizedQa = rawQa
-            .map((item, idx) => {
-                if (typeof item === "string") {
-                    return {
-                        question_number: idx + 1,
-                        topic: req.body?.subject || "General",
-                        question: req.body?.questions?.[idx] || `Question ${idx + 1}`,
-                        answer: item.trim() || "No spoken response",
-                    };
-                }
-                return {
-                    question_number: Number(item?.question_number ?? item?.questionNumber) || idx + 1,
-                    topic: String(item?.topic || req.body?.subject || "General").trim(),
-                    question: String(item?.question || `Question ${idx + 1}`).trim(),
-                    answer: String(item?.answer ?? item?.answer_text ?? "").trim() || "No spoken response",
-                };
-            });
 
         client = await db.connect();
         await client.query("BEGIN");
 
-        let attemptRow = null;
+        // 1. Get and lock student attempt
+        const attemptResult = await client.query(
+            `SELECT *
+             FROM student_viva_attempts
+             WHERE id = $1
+               AND student_id = $2
+             FOR UPDATE`,
+            [attemptId, studentId]
+        );
 
-        if (paramAttemptId && Number.isInteger(Number(paramAttemptId))) {
-            const byId = await client.query(
-                `SELECT *
-                 FROM student_viva_attempts
-                 WHERE id = $1
-                   AND student_id = $2
-                 FOR UPDATE`,
-                [Number(paramAttemptId), studentId]
-            );
-            attemptRow = byId.rows[0] || null;
-        }
-
-        if (!attemptRow && vivaId) {
-            const byViva = await client.query(
-                `SELECT *
-                 FROM student_viva_attempts
-                 WHERE viva_id = $1
-                   AND student_id = $2
-                 ORDER BY id DESC
-                 LIMIT 1
-                 FOR UPDATE`,
-                [vivaId, studentId]
-            );
-            attemptRow = byViva.rows[0] || null;
-        }
-
-        if (!attemptRow && vivaId) {
-            const createdAttempt = await client.query(
-                `INSERT INTO student_viva_attempts
-                 (viva_id, student_id, status, total_questions)
-                 VALUES ($1, $2, 'In Progress', $3)
-                 RETURNING *`,
-                [vivaId, studentId, normalizedQa.length || 5]
-            );
-            attemptRow = createdAttempt.rows[0];
-        }
-
-        if (!attemptRow) {
+        if (!attemptResult.rows.length) {
             await client.query("ROLLBACK");
+
             return res.status(404).json({
                 success: false,
-                message: "Viva attempt not found",
+                message: "Viva attempt not found"
             });
         }
 
-        const targetAttemptId = attemptRow.id;
+        const attempt = attemptResult.rows[0];
 
-        // Clear old rows for this attempt if re-submitting a clean set, then insert answers
-        await client.query(
-            `DELETE FROM student_viva_answers
-             WHERE attempt_id = $1`,
-            [targetAttemptId]
-        );
+        // 2. Handle already completed attempt
+        if (attempt.status === "Completed") {
+            await client.query("COMMIT");
 
-        for (const item of normalizedQa) {
-            await client.query(
-                `INSERT INTO student_viva_answers
-                 (attempt_id, question_number, question, answer_text)
-                 VALUES ($1, $2, $3, $4)`,
-                [
-                    targetAttemptId,
-                    item.question_number,
-                    item.question,
-                    item.answer,
-                ]
-            );
+            return res.json({
+                success: true,
+                message: "Viva already submitted",
+                attemptId,
+                status: "Completed"
+            });
         }
 
-        const totalQuestions =
-            Number(attemptRow.total_questions) || normalizedQa.length || 0;
+        if (attempt.status !== "In Progress") {
+            await client.query("ROLLBACK");
 
+            return res.status(400).json({
+                success: false,
+                message: "Viva attempt is not active"
+            });
+        }
+
+        // 3. Count saved answers and calculate marks
+        const answersResult = await client.query(
+            `SELECT
+                COUNT(*)::INTEGER AS answered_questions,
+                COALESCE(SUM(score), 0) AS total_score
+             FROM student_viva_answers
+             WHERE attempt_id = $1`,
+            [attemptId]
+        );
+
+        const answeredQuestions = Number(
+            answersResult.rows[0].answered_questions
+        );
+
+        const totalQuestions = Number(attempt.total_questions);
+
+        const totalScore = Number(
+            answersResult.rows[0].total_score
+        );
+
+        // 4. Verify all questions have been answered
+        if (answeredQuestions !== totalQuestions) {
+            await client.query("ROLLBACK");
+
+            return res.status(400).json({
+                success: false,
+                message: "All viva questions must be answered before submission",
+                answeredQuestions,
+                totalQuestions
+            });
+        }
+
+        // 5. Finalize attempt
         const updatedAttempt = await client.query(
             `UPDATE student_viva_attempts
              SET status = 'Completed',
-                 total_questions = $1,
+                 attempted_questions = $1,
+                 total_score = $2,
                  completed_at = COALESCE(completed_at, NOW())
-             WHERE id = $2
-               AND student_id = $3
+             WHERE id = $3
+               AND student_id = $4
              RETURNING *`,
-            [totalQuestions, targetAttemptId, studentId]
+            [
+                answeredQuestions,
+                totalScore,
+                attemptId,
+                studentId
+            ]
         );
 
         await client.query("COMMIT");
@@ -1188,26 +1173,35 @@ exports.completeViva = async (req, res) => {
         return res.json({
             success: true,
             message: "Viva submitted successfully",
-            attemptId: targetAttemptId,
-            attempt: updatedAttempt.rows[0],
+            attemptId,
+            answeredQuestions,
+            totalQuestions,
+            totalScore,
+            maxScore: totalQuestions * MAX_SCORE,
+            attempt: updatedAttempt.rows[0]
         });
+
     } catch (error) {
+
         if (client) {
-            try {
-                await client.query("ROLLBACK");
-            } catch {
-                // ignore rollback error
-            }
+            await rollback(client);
         }
+
         console.error("completeViva Error:", error);
+
         return res.status(500).json({
             success: false,
-            message: error.message || "Unable to submit viva",
+            message: "Unable to submit viva",
+            error: error.message
         });
+
     } finally {
-        client?.release();
+        if (client) {
+            client.release();
+        }
     }
 };
+
 // ======================================================
 // 6. STUDENT VIVA HISTORY
 // ======================================================

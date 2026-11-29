@@ -928,24 +928,37 @@ exports.vivaEmailVerification = async (req, res) => {
         const student = studentResult.rows[0];
 
         // =========================================
-        // SEND OTP
+        // SEND OTP USING BREVO HTTPS API
         // =========================================
 
         if (action === "send") {
 
-            if (!student.email) {
+            const recipientEmail = String(student.email || "").trim();
+            const brevoApiKey = process.env.BREVO_API_KEY;
+            const senderEmail = process.env.BREVO_SENDER_EMAIL;
+
+            if (!recipientEmail) {
                 return res.status(400).json({
                     success: false,
                     message: "Registered email not found. Please update your profile."
                 });
             }
 
-            if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
-                console.error("Email configuration missing in Render");
+            if (!brevoApiKey || !senderEmail) {
+                console.error("BREVO CONFIGURATION MISSING");
 
                 return res.status(500).json({
                     success: false,
                     message: "Email service is not configured"
+                });
+            }
+
+            if (typeof fetch !== "function") {
+                console.error("Node.js fetch is unavailable. Use Node.js 18+.");
+
+                return res.status(500).json({
+                    success: false,
+                    message: "Server email configuration error"
                 });
             }
 
@@ -965,16 +978,17 @@ exports.vivaEmailVerification = async (req, res) => {
                 Date.now() + 5 * 60 * 1000
             );
 
-            // Configure Gmail transporter
-            const transporter = nodemailer.createTransport({
-                service: "gmail",
-                auth: {
-                    user: process.env.EMAIL_USER,
-                    pass: process.env.EMAIL_PASS
-                }
-            });
+            // Escape student name for HTML
+            const safeName = String(student.name || "Student")
+                .replace(/[&<>"']/g, (char) => ({
+                    "&": "&amp;",
+                    "<": "&lt;",
+                    ">": "&gt;",
+                    '"': "&quot;",
+                    "'": "&#39;"
+                })[char]);
 
-            // Save OTP before sending email
+            // Save OTP before sending
             await db.query(
                 `INSERT INTO viva_email_verifications
                 (student_id, otp_hash, expires_at, is_verified)
@@ -988,102 +1002,217 @@ exports.vivaEmailVerification = async (req, res) => {
                 [student.id, otpHash, expiresAt]
             );
 
-            // Send email
-            await transporter.sendMail({
-                from: `"Smart Students Classes" <${process.env.EMAIL_USER}>`,
-                to: student.email,
-                subject: "Viva Examination - Email Verification OTP",
+            // Invalidate OTP if Brevo sending fails
+            const invalidatePendingOTP = async () => {
+                try {
+                    await db.query(
+                        `UPDATE viva_email_verifications
+                         SET otp_hash = NULL,
+                             expires_at = NOW()
+                         WHERE student_id = $1
+                         AND otp_hash = $2
+                         AND is_verified = false`,
+                        [student.id, otpHash]
+                    );
+                } catch (cleanupError) {
+                    console.error(
+                        "OTP CLEANUP ERROR:",
+                        cleanupError.message
+                    );
+                }
+            };
 
-                html: `
-                <!DOCTYPE html>
-                <html>
-                <body style="margin:0;padding:25px;background:#f3f4f6;font-family:Arial,sans-serif;">
+            // Email HTML
+            const htmlContent = `
+            <!DOCTYPE html>
+            <html>
+            <body style="margin:0;padding:25px;background:#f3f4f6;font-family:Arial,sans-serif;">
 
-                    <div style="max-width:550px;margin:auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e5e7eb;">
+                <div style="max-width:550px;margin:auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e5e7eb;">
 
-                        <div style="background:#1e3a8a;padding:25px;text-align:center;color:white;">
-                            <h1 style="margin:0;font-size:25px;">
-                                Smart Students Classes
+                    <div style="background:#1e3a8a;padding:25px;text-align:center;color:white;">
+                        <h1 style="margin:0;font-size:25px;">
+                            Smart Students Classes
+                        </h1>
+
+                        <p style="margin:10px 0 0;font-size:14px;">
+                            Viva Examination 2026-27
+                        </p>
+                    </div>
+
+                    <div style="padding:30px;color:#333333;">
+
+                        <h2 style="color:#1e3a8a;">
+                            Hello ${safeName},
+                        </h2>
+
+                        <p style="font-size:15px;line-height:1.7;">
+                            You have requested email verification for your
+                            Viva Examination at Smart Students Classes.
+                        </p>
+
+                        <p style="font-size:15px;line-height:1.7;">
+                            Please use the following One-Time Password (OTP).
+                        </p>
+
+                        <div style="background:#eff6ff;border:1px dashed #2563eb;border-radius:10px;padding:22px;text-align:center;margin:25px 0;">
+
+                            <p style="margin:0 0 12px;color:#1e40af;font-size:14px;">
+                                YOUR VERIFICATION CODE
+                            </p>
+
+                            <h1 style="margin:0;color:#1e3a8a;letter-spacing:8px;font-size:34px;">
+                                ${code}
                             </h1>
 
-                            <p style="margin:10px 0 0;font-size:14px;">
-                                Viva Examination 2026-27
-                            </p>
                         </div>
 
-                        <div style="padding:30px;color:#333333;">
+                        <p><strong>Important:</strong></p>
 
-                            <h2 style="color:#1e3a8a;">
-                                Hello ${String(student.name || "Student").replace(/[&<>"']/g, "")},
-                            </h2>
+                        <ul style="font-size:14px;line-height:1.8;color:#555;">
+                            <li>This OTP is valid for only 5 minutes.</li>
+                            <li>Do not share this OTP with anyone.</li>
+                            <li>This OTP is intended only for viva verification.</li>
+                            <li>If you did not request this verification, ignore this email.</li>
+                        </ul>
 
-                            <p style="font-size:15px;line-height:1.7;">
-                                You have requested email verification for your
-                                Viva Examination at Smart Students Classes.
-                            </p>
+                        <p style="font-size:14px;margin-top:25px;">
+                            Best wishes for your Viva Examination!
+                        </p>
 
-                            <p style="font-size:15px;line-height:1.7;">
-                                Please use the following One-Time Password (OTP).
-                            </p>
-
-                            <div style="background:#eff6ff;border:1px dashed #2563eb;border-radius:10px;padding:22px;text-align:center;margin:25px 0;">
-
-                                <p style="margin:0 0 12px;color:#1e40af;font-size:14px;">
-                                    YOUR VERIFICATION CODE
-                                </p>
-
-                                <h1 style="margin:0;color:#1e3a8a;letter-spacing:8px;font-size:34px;">
-                                    ${code}
-                                </h1>
-
-                            </div>
-
-                            <p><strong>Important:</strong></p>
-
-                            <ul style="font-size:14px;line-height:1.8;color:#555;">
-                                <li>This OTP is valid for only 5 minutes.</li>
-                                <li>Do not share this OTP with anyone.</li>
-                                <li>This OTP is intended only for viva verification.</li>
-                                <li>If you did not request this verification, ignore this email.</li>
-                            </ul>
-
-                            <p style="font-size:14px;margin-top:25px;">
-                                Best wishes for your Viva Examination!
-                            </p>
-
-                            <p style="font-size:14px;">
-                                Regards,<br/>
-                                <strong>Smart Students Classes</strong><br/>
-                                Examination Department
-                            </p>
-
-                        </div>
-
-                        <div style="background:#f9fafb;padding:15px;text-align:center;border-top:1px solid #e5e7eb;">
-                            <p style="font-size:12px;color:#777;margin:0;">
-                                This is an automated email. Please do not reply.
-                            </p>
-
-                            <p style="font-size:12px;color:#777;margin:6px 0 0;">
-                                © 2026-27 Smart Students Classes. All rights reserved.
-                            </p>
-                        </div>
+                        <p style="font-size:14px;">
+                            Regards,<br/>
+                            <strong>Smart Students Classes</strong><br/>
+                            Examination Department
+                        </p>
 
                     </div>
 
-                </body>
-                </html>
-                `
-            });
+                    <div style="background:#f9fafb;padding:15px;text-align:center;border-top:1px solid #e5e7eb;">
+                        <p style="font-size:12px;color:#777;margin:0;">
+                            This is an automated email. Please do not reply.
+                        </p>
 
-            console.log(
-                `Viva OTP email sent successfully for student ID: ${student.id}`
-            );
+                        <p style="font-size:12px;color:#777;margin:6px 0 0;">
+                            © 2026-27 Smart Students Classes. All rights reserved.
+                        </p>
+                    </div>
+
+                </div>
+
+            </body>
+            </html>
+            `;
+
+            // Send through Brevo HTTPS API
+            const controller = new AbortController();
+
+            const timeoutId = setTimeout(() => {
+                controller.abort();
+            }, 15000);
+
+            let emailResponse;
+            let responseText = "";
+
+            try {
+                emailResponse = await fetch(
+                    "https://api.brevo.com/v3/smtp/email",
+                    {
+                        method: "POST",
+
+                        headers: {
+                            "accept": "application/json",
+                            "api-key": brevoApiKey,
+                            "content-type": "application/json"
+                        },
+
+                        signal: controller.signal,
+
+                        body: JSON.stringify({
+                            sender: {
+                                name: "Smart Students Classes",
+                                email: senderEmail
+                            },
+
+                            to: [
+                                {
+                                    email: recipientEmail,
+                                    name: student.name || "Student"
+                                }
+                            ],
+
+                            subject: "Viva Examination - Email Verification OTP",
+
+                            htmlContent,
+
+                            textContent:
+                                `Hello ${student.name || "Student"}, ` +
+                                `Your Viva Examination OTP is ${code}. ` +
+                                `It is valid for 5 minutes.`
+                        })
+                    }
+                );
+
+                responseText = await emailResponse.text();
+
+            } catch (emailError) {
+
+                await invalidatePendingOTP();
+
+                console.error("BREVO EMAIL REQUEST FAILED:", {
+                    message: emailError.message,
+                    name: emailError.name
+                });
+
+                return res.status(502).json({
+                    success: false,
+                    message: "Unable to send OTP email. Please try again.",
+                    error: "EMAIL_DELIVERY_FAILED"
+                });
+
+            } finally {
+                clearTimeout(timeoutId);
+            }
+
+            // Parse Brevo response
+            let brevoResult = {};
+
+            try {
+                brevoResult = responseText
+                    ? JSON.parse(responseText)
+                    : {};
+            } catch {
+                brevoResult = {
+                    raw: responseText
+                };
+            }
+
+            // Handle Brevo API errors
+            if (!emailResponse.ok) {
+
+                await invalidatePendingOTP();
+
+                console.error("BREVO API ERROR:", {
+                    status: emailResponse.status,
+                    response: brevoResult
+                });
+
+                return res.status(502).json({
+                    success: false,
+                    message: "Email provider rejected the request.",
+                    error: "BREVO_API_ERROR"
+                });
+            }
+
+            console.log("Viva OTP email accepted by Brevo:", {
+                studentId: student.id,
+                messageId: brevoResult.messageId
+            });
 
             return res.status(200).json({
                 success: true,
                 message: "OTP sent successfully",
-                email: student.email.replace(
+                email: recipientEmail.replace(
                     /^(.{2}).*(@.*)$/,
                     "$1*****$2"
                 )
@@ -1091,7 +1220,7 @@ exports.vivaEmailVerification = async (req, res) => {
         }
 
         // =========================================
-        // VERIFY OTP
+        // VERIFY OTP (UNCHANGED)
         // =========================================
 
         if (action === "verify") {

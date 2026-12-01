@@ -4,6 +4,7 @@ const {
   uploadStudyMaterial,
   getMaterialByClass,
   deleteMaterial,
+editStudyMaterial
 } = require("../controllers/studyMaterialController");
 
 //Middlewares
@@ -19,5 +20,10 @@ const upload = multer({ storage: storage });
 router.post("/upload",authMiddleware,adminMiddleware, upload.single("file"), uploadStudyMaterial);
 router.get("/:className",authMiddleware,getMaterialByClass);
 router.delete("/:id",authMiddleware,adminMiddleware, deleteMaterial);
+router.put(
+  "/:id",
+  upload.single("file"),
+  editStudyMaterial
+);
 
 module.exports = router;

@@ -19,6 +19,8 @@ cloudinary.config({
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
 
+
+
 // ================= UPLOAD (ONLY SUPABASE) =================
 async function uploadStudyMaterial(req, res) {
   const { title, class_name, subject } = req.body;
@@ -158,8 +160,132 @@ async function deleteMaterial(req, res) {
   }
 }
 
+
+
+// ================= EDIT STUDY MATERIAL =================
+
+async function editStudyMaterial(req, res) {
+  try {
+    const { id } = req.params;
+    const { title, class_name, subject } = req.body;
+
+    // 1. Existing material fetch
+    const { rows } = await db.query(
+      `SELECT * FROM study_material WHERE id = $1`,
+      [id]
+    );
+
+    if (!rows.length) {
+      return res.status(404).json({
+        success: false,
+        message: "Material not found"
+      });
+    }
+
+    const old = rows[0];
+
+    let filePath = old.file_path;
+    let storageType = old.storage_type;
+
+    // 2. New PDF upload (if provided)
+    if (req.file) {
+      const fileName = `${Date.now()}-${req.file.originalname}`;
+      const folder = `class-${class_name || old.class_name}`;
+      const newPath = `${folder}/${fileName}`;
+
+      const { error } = await supabase.storage
+        .from(SUPABASE_STUDY_BUCKET)
+        .upload(newPath, req.file.buffer, {
+          contentType: req.file.mimetype,
+          upsert: false
+        });
+
+      if (error) throw error;
+
+      const { data } = supabase.storage
+        .from(SUPABASE_STUDY_BUCKET)
+        .getPublicUrl(newPath);
+
+      filePath = data.publicUrl;
+      storageType = "supabase";
+    }
+
+    // 3. Update database
+    const { rows: updated } = await db.query(
+      `UPDATE study_material
+       SET title = $1,
+           class_name = $2,
+           subject = $3,
+           file_path = $4,
+           storage_type = $5
+       WHERE id = $6
+       RETURNING *`,
+      [
+        title ?? old.title,
+        class_name ?? old.class_name,
+        subject ?? old.subject,
+        filePath,
+        storageType,
+        id
+      ]
+    );
+
+    // 4. Delete old file after successful update
+    if (req.file && old.file_path) {
+      try {
+        if (old.storage_type === "supabase") {
+          const marker =
+            `/storage/v1/object/public/${SUPABASE_STUDY_BUCKET}/`;
+
+          const oldPath = new URL(old.file_path)
+            .pathname.split(marker)[1];
+
+          if (oldPath) {
+            const { error } = await supabase.storage
+              .from(SUPABASE_STUDY_BUCKET)
+              .remove([oldPath]);
+
+            if (error) console.error("Old file delete error:", error);
+          }
+        }
+
+        // Old Cloudinary file
+        else if (old.storage_type === "cloudinary") {
+          const publicId = old.file_path
+            .split("/upload/")[1]
+            ?.replace(/^v\d+\//, "")
+            ?.replace(/\.[^/.]+$/, "");
+
+          if (publicId) {
+            await cloudinary.uploader.destroy(publicId, {
+              resource_type: "auto"
+            });
+          }
+        }
+      } catch (deleteError) {
+        console.error("OLD FILE DELETE ERROR:", deleteError);
+      }
+    }
+
+    res.json({
+      success: true,
+      message: "Study material updated successfully",
+      data: updated[0]
+    });
+
+  } catch (err) {
+    console.error("EDIT MATERIAL ERROR:", err);
+
+    res.status(500).json({
+      success: false,
+      message: err.message
+    });
+  }
+}
+
 module.exports = {
   uploadStudyMaterial,
   getMaterialByClass,
   deleteMaterial,
+  editStudyMaterial,
 };

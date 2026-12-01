@@ -99,67 +99,87 @@ async function getMaterialByClass(req, res) {
   }
 }
 
+
 // ================= DELETE (AUTO DETECT CLOUD) =================
+
 async function deleteMaterial(req, res) {
   try {
-    const sql = `
-      SELECT file_path, storage_type
-      FROM study_material
-      WHERE id = $1
-    `;
+    const { id } = req.params;
 
-    const { rows } = await db.query(sql, [req.params.id]);
+    // 1. Fetch material
+    const { rows } = await db.query(
+      `SELECT file_path, storage_type
+       FROM study_material
+       WHERE id = $1`,
+      [id]
+    );
 
     if (!rows.length) {
       return res.status(404).json({
         success: false,
-        message: "Material not found",
+        message: "Material not found"
       });
     }
 
     const { file_path, storage_type } = rows[0];
 
-    // 🔴 OLD CLOUDINARY
-    if (storage_type === "cloudinary") {
+    // 2. Delete from Supabase
+    if (storage_type === "supabase" && file_path) {
+      const marker =
+        `/storage/v1/object/public/${SUPABASE_STUDY_BUCKET}/`;
+
+      const url = new URL(file_path);
+      const filePath = url.pathname.split(marker)[1];
+
+      if (filePath) {
+        const { error } = await supabase.storage
+          .from(SUPABASE_STUDY_BUCKET)
+          .remove([decodeURIComponent(filePath)]);
+
+        if (error) throw error;
+      }
+    }
+
+    // 3. Delete from old Cloudinary
+    else if (storage_type === "cloudinary" && file_path) {
       const publicId = file_path
         .split("/upload/")[1]
+        ?.replace(/^v\d+\//, "")
         ?.replace(/\.[^/.]+$/, "");
 
       if (publicId) {
-        await cloudinary.uploader.destroy(publicId, {
-          resource_type: "auto",
-        });
+        const result = await cloudinary.uploader.destroy(
+          publicId,
+          { resource_type: "auto" }
+        );
+
+        if (result.result !== "ok" &&
+            result.result !== "not found") {
+          throw new Error("Cloudinary file deletion failed");
+        }
       }
     }
 
-    // 🟢 SUPABASE
-    if (storage_type === "supabase") {
-      const path = file_path.split(`/${SUPABASE_STUDY_BUCKET}/`)[1];
+    // 4. Delete database record
+    await db.query(
+      `DELETE FROM study_material WHERE id = $1`,
+      [id]
+    );
 
-      if (path) {
-        await supabase.storage
-          .from(SUPABASE_BUCKET)
-          .remove([path]);
-      }
-    }
-
-    await db.query(`DELETE FROM study_material WHERE id = $1`, [
-      req.params.id,
-    ]);
-
-    res.json({
+    return res.json({
       success: true,
-      message: "Delete successful ✅",
+      message: "Study material deleted successfully"
     });
+
   } catch (err) {
     console.error("DELETE ERROR:", err);
-    res.status(500).json({
+
+    return res.status(500).json({
       success: false,
-      message: err.message,
+      message: err.message
     });
   }
 }
-
 
 
 // ================= EDIT STUDY MATERIAL =================

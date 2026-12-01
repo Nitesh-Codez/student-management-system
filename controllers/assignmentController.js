@@ -257,6 +257,122 @@ async function getAssignmentsByClass(req, res) {
     res.status(500).json({ success: false, message: err.message });
   }
 }
+
+
+// ================= DELETE ADMIN ASSIGNMENT =================
+
+async function deleteAdminAssignment(req, res) {
+  const client = await db.connect();
+
+  try {
+    const { id } = req.params;
+
+    await client.query("BEGIN");
+
+    // 1. Admin assignment verify
+    const { rows } = await client.query(
+      `SELECT * FROM assignment_uploads
+       WHERE id = $1 AND uploader_role = 'admin'
+       FOR UPDATE`,
+      [id]
+    );
+
+    if (!rows.length) {
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        success: false,
+        message: "Admin assignment not found"
+      });
+    }
+
+    const assignment = rows[0];
+
+    // 2. Related student submissions fetch
+    const { rows: submissions } = await client.query(
+      `SELECT id, file_path, storage_type
+       FROM assignment_uploads
+       WHERE uploader_role = 'student'
+       AND task_title = $1
+       AND class = $2`,
+      [assignment.task_title, assignment.class]
+    );
+
+    // 3. Delete student submissions from DB
+    await client.query(
+      `DELETE FROM assignment_uploads
+       WHERE uploader_role = 'student'
+       AND task_title = $1
+       AND class = $2`,
+      [assignment.task_title, assignment.class]
+    );
+
+    // 4. Delete admin assignment from DB
+    await client.query(
+      `DELETE FROM assignment_uploads
+       WHERE id = $1`,
+      [id]
+    );
+
+    await client.query("COMMIT");
+
+    // 5. Delete files from Supabase after DB commit
+    const filesToDelete = [
+      {
+        file_path: assignment.file_path,
+        storage_type: assignment.storage_type
+      },
+      ...submissions
+    ];
+
+    const marker =
+      `/storage/v1/object/public/${ASSIGNMENT_BUCKET}/`;
+
+    const objectPaths = filesToDelete
+      .filter(file => file.storage_type === "supabase")
+      .map(file => {
+        if (!file.file_path) return null;
+
+        try {
+          const url = new URL(file.file_path);
+          return url.pathname.split(marker)[1] || null;
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+
+    if (objectPaths.length) {
+      const { error } = await supabase.storage
+        .from(ASSIGNMENT_BUCKET)
+        .remove([...new Set(objectPaths)]);
+
+      if (error) {
+        console.error("SUPABASE DELETE ERROR:", error);
+      }
+    }
+
+    return res.json({
+      success: true,
+      message: "Assignment and related submissions deleted successfully",
+      deleted_submissions: submissions.length
+    });
+
+  } catch (err) {
+    await client.query("ROLLBACK");
+
+    console.error("DELETE ADMIN ASSIGNMENT ERROR:", err);
+
+    return res.status(500).json({
+      success: false,
+      message: err.message
+    });
+
+  } finally {
+    client.release();
+  }
+}
+
 // ============================================================
 // ================= GET ADMIN TASKS ===========================
 // ============================================================
@@ -500,4 +616,5 @@ module.exports = {
   editAssignment,
   getSubmissionsByTask,
   updateRating,
+  deleteAdminAssignment
 };

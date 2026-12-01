@@ -22,7 +22,8 @@ const {
   deleteAssignment,
   getSubmissionsByTask,
   updateRating,
-  editAssignment,// ✅ ADD THIS
+  editAssignment,
+  deleteAdminAssignment
 } = require("../controllers/assignmentController");
 
 // ================= ROUTES =================
@@ -30,6 +31,9 @@ const {
 // Admin upload
 router.post("/admin/upload", authMiddleware,adminMiddleware, adminUpload.single("file"), uploadAssignment);
 
+//Admin Assignment delete
+
+router.post("admin/:id",authMiddleware,adminMiddleware, deleteAdminAssignment)
 // Student upload
 router.post("/student/upload",authMiddleware, studentUpload.single("file"), uploadAssignment);
 

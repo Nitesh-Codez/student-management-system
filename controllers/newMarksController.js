@@ -315,6 +315,7 @@ exports.checkMarks = async (req, res) => {
 // ==================================================
 // Get Current Attendance Marks
 // ==================================================
+
 exports.getCurrentAttendanceMarks = async (req, res) => {
   try {
     const { studentId, session, examType } = req.query;
@@ -326,123 +327,117 @@ exports.getCurrentAttendanceMarks = async (req, res) => {
       });
     }
 
-    // ==========================================
-    // Check Locked Attendance Marks
-    // ==========================================
-    const { rows: savedRows } = await db.query(
-      `
-        SELECT attendance_marks, attendance_locked
-        FROM marks_new
-        WHERE student_id = $1
-          AND session = $2
-          AND exam_type = $3
-        ORDER BY id DESC
-        LIMIT 1
-      `,
-      [studentId, session, examType]
-    );
+    // -----------------------------------
+    // 1. Academic Session Date Range
+    // Example: 2026-27
+    // -----------------------------------
+    const sessionStartYear = Number(session.split("-")[0]);
 
-    // If attendance is locked, return saved marks
-    if (
-      savedRows.length > 0 &&
-      savedRows[0].attendance_locked === true
-    ) {
-      return res.json({
-        success: true,
-        attendanceMarks: Number(savedRows[0].attendance_marks) || 0,
-        attendanceLocked: true
+    if (!sessionStartYear || !Number.isFinite(sessionStartYear)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid academic session"
       });
     }
 
-    // ==========================================
-    // Current Session Year
-    // ==========================================
+    const startDate = `${sessionStartYear}-04-01`;
+    const sessionEndDate = `${sessionStartYear + 1}-03-31`;
+
     const today = new Date();
+    const todayDate = today.toISOString().split("T")[0];
 
-    const sessionYear =
-      today.getMonth() + 1 >= 4
-        ? today.getFullYear()
-        : today.getFullYear() - 1;
+    const endDate =
+      todayDate < sessionEndDate
+        ? todayDate
+        : sessionEndDate;
 
-    const startDate = `${sessionYear}-04-01`;
-    const endDate = today.toISOString().split("T")[0];
-
-    // ==========================================
-    // Fetch Attendance Records
-    // ==========================================
+    // -----------------------------------
+    // 2. Fetch Subject-Wise Attendance
+    // -----------------------------------
     const { rows } = await db.query(
       `
         SELECT
-          EXTRACT(MONTH FROM date)::int AS month,
-          status
+          subject_code,
+          COUNT(*) FILTER (
+            WHERE status = 'Present'
+          )::int AS present,
+          COUNT(*) FILTER (
+            WHERE status = 'Absent'
+          )::int AS absent,
+          COUNT(*) FILTER (
+            WHERE status IN ('Present', 'Absent')
+          )::int AS total
         FROM attendance
         WHERE student_id = $1
           AND date BETWEEN $2 AND $3
+        GROUP BY subject_code
+        ORDER BY subject_code
       `,
       [studentId, startDate, endDate]
     );
 
-    let totalMarks = 0;
-    let totalMonths = 0;
+    // -----------------------------------
+    // 3. Calculate Marks for Each Subject
+    // -----------------------------------
+    const subjectMarks = rows.map((row) => {
+      const present = Number(row.present) || 0;
+      const absent = Number(row.absent) || 0;
+      const total = present + absent;
 
-    // ==========================================
-    // April → Current Month
-    // ==========================================
-    const lastMonth =
-      today.getFullYear() === sessionYear
-        ? today.getMonth() + 1
-        : 12;
+      const percentage =
+        total === 0
+          ? 0
+          : (present / total) * 100;
 
-    for (let month = 4; month <= lastMonth; month++) {
-      const monthData = rows.filter(
-        (r) => r.month === month
-      );
+      let marks = 0;
 
-      if (monthData.length === 0) {
-        continue;
+      if (percentage > 75 && percentage < 80) {
+        marks = 1;
+      } else if (percentage >= 80 && percentage < 85) {
+        marks = 2;
+      } else if (percentage >= 85 && percentage < 90) {
+        marks = 3;
+      } else if (percentage >= 90 && percentage < 95) {
+        marks = 4;
+      } else if (percentage >= 95) {
+        marks = 5;
       }
 
-      // Valid attendance days
-      const validDays = monthData.filter(
-        (r) =>
-          r.status === "Present" ||
-          r.status === "Absent"
-      ).length;
+      return {
+        subjectCode: row.subject_code,
+        present,
+        absent,
+        total,
+        percentage: Number(percentage.toFixed(1)),
+        attendanceMarks: marks
+      };
+    });
 
-      // Present days
-      const presentDays = monthData.filter(
-        (r) => r.status === "Present"
-      ).length;
+    // -----------------------------------
+    // 4. Calculate Average Subject Marks
+    // -----------------------------------
+    const totalMarks = subjectMarks.reduce(
+      (sum, subject) => sum + subject.attendanceMarks,
+      0
+    );
 
-      // Attendance percentage
-      const percentage =
-        validDays === 0
-          ? 0
-          : (presentDays / validDays) * 100;
-
-      // Attendance marks
-      const marks =
-        percentage <= 75
-          ? 0
-          : Math.ceil((percentage - 75) / 5);
-
-      totalMarks += marks;
-      totalMonths++;
-    }
-
-    // ==========================================
-    // Final Attendance Marks
-    // ==========================================
-    const attendanceMarks =
-      totalMonths === 0
+    const averageMarks =
+      subjectMarks.length === 0
         ? 0
-        : Number(
-            (totalMarks / totalMonths).toFixed(2)
-          );
+        : Number((totalMarks / subjectMarks.length).toFixed(2));
 
+    // -----------------------------------
+    // 5. Response
+    // -----------------------------------
     return res.json({
       success: true,
-      attendanceMarks,
+      studentId: Number(studentId),
+      session,
+      examType,
+      subjectMarks,
+      totalSubjects: subjectMarks.length,
+      totalAttendanceMarks: totalMarks,
+      averageAttendanceMarks: averageMarks,
       attendanceLocked: false
     });
 

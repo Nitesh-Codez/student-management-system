@@ -316,6 +316,7 @@ exports.checkMarks = async (req, res) => {
 // Get Current Attendance Marks
 // ==================================================
 
+
 exports.getCurrentAttendanceMarks = async (req, res) => {
   try {
     const { studentId, session, examType } = req.query;

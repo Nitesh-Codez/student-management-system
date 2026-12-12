@@ -27,6 +27,7 @@ const holidayRoutes = require("./routes/holidayRoutes");
 const aiInterviewRoutes = require("./routes/aiInterviewRoutes.js");
 const adminVivaRoutes = require("./routes/adminVivaRoutes");
 const studentVivaRoutes = require("./routes/studentVivaRoutes");
+const adminFormsRoutes = require("./routes/adminFormsRoutes");
 
 
 // ==================== DB INIT ====================
@@ -69,6 +70,7 @@ app.use("/api/holidays", holidayRoutes);
 app.use("/api/interview", aiInterviewRoutes);
 app.use("/api/admin/viva", adminVivaRoutes);
 app.use("/api/student/viva", studentVivaRoutes);
+app.use("/api/admin-forms", adminFormsRoutes);
 
 // ==================== STATIC FILES ====================
 app.use("/uploads", express.static(path.join(__dirname, "uploads")));

@@ -219,7 +219,8 @@ const getSubmittedStudentsForMarks = async (req, res) => {
   try {
     const query = `
       SELECT
-        e.id AS registration_id,
+        e.id AS regi
+        stration_id,
         e.student_id,
         e.student_name,
         e.student_class,

@@ -3,7 +3,7 @@ const pool = require("../db");
 // 1. CREATE FORM
 exports.createForm = async (req, res) => {
   try {
-    const { title, description, questions } = req.body;
+    const { title, description, questions, allow_multiple } = req.body;
 
     if (!title || !Array.isArray(questions) || questions.length === 0) {
       return res.status(400).json({
@@ -12,11 +12,19 @@ exports.createForm = async (req, res) => {
       });
     }
 
+    const allowMultipleVal =
+      allow_multiple === undefined ? true : Boolean(allow_multiple);
+
     const result = await pool.query(
-      `INSERT INTO admin_forms (title, description, questions)
-       VALUES ($1, $2, $3::jsonb)
+      `INSERT INTO admin_forms (title, description, questions, allow_multiple)
+       VALUES ($1, $2, $3::jsonb, $4)
        RETURNING *`,
-      [title.trim(), description || "", JSON.stringify(questions)]
+      [
+        title.trim(),
+        description || "",
+        JSON.stringify(questions),
+        allowMultipleVal
+      ]
     );
 
     res.status(201).json({
@@ -51,10 +59,11 @@ exports.getAllForms = async (req, res) => {
   }
 };
 
-// 3. GET SINGLE FORM
+// 3. GET SINGLE FORM (also supports ?respondentKey=... to check already_filled)
 exports.getFormById = async (req, res) => {
   try {
     const { id } = req.params;
+    const respondentKey = String(req.query?.respondentKey || "").trim();
 
     const result = await pool.query(
       "SELECT * FROM admin_forms WHERE id = $1",
@@ -65,9 +74,23 @@ exports.getFormById = async (req, res) => {
       return res.status(404).json({ success: false, message: "Form not found" });
     }
 
+    const form = result.rows[0];
+    let alreadyFilled = false;
+
+    if (form.allow_multiple === false && respondentKey) {
+      const existing = await pool.query(
+        `SELECT id FROM admin_form_responses
+         WHERE form_id = $1 AND respondent_key = $2
+         LIMIT 1`,
+        [id, respondentKey]
+      );
+      alreadyFilled = existing.rows.length > 0;
+    }
+
     res.json({
       success: true,
-      form: result.rows[0]
+      form,
+      already_filled: alreadyFilled
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -78,21 +101,23 @@ exports.getFormById = async (req, res) => {
 exports.updateForm = async (req, res) => {
   try {
     const { id } = req.params;
-    const { title, description, questions, is_active } = req.body;
+    const { title, description, questions, is_active, allow_multiple } = req.body;
 
     const result = await pool.query(
       `UPDATE admin_forms
        SET title = COALESCE($1, title),
            description = COALESCE($2, description),
            questions = COALESCE($3::jsonb, questions),
-           is_active = COALESCE($4, is_active)
-       WHERE id = $5
+           is_active = COALESCE($4, is_active),
+           allow_multiple = COALESCE($5, allow_multiple)
+       WHERE id = $6
        RETURNING *`,
       [
         title ?? null,
         description ?? null,
         questions !== undefined ? JSON.stringify(questions) : null,
         is_active ?? null,
+        allow_multiple ?? null,
         id
       ]
     );
@@ -134,11 +159,11 @@ exports.deleteForm = async (req, res) => {
   }
 };
 
-// 6. SUBMIT RESPONSE
+// 6. SUBMIT RESPONSE (enforces is_active & allow_multiple = false)
 exports.submitResponse = async (req, res) => {
   try {
     const { id } = req.params;
-    const { respondent_name, answers } = req.body;
+    const { respondent_name, respondent_key, answers } = req.body;
 
     if (!answers || typeof answers !== "object" || Array.isArray(answers)) {
       return res.status(400).json({
@@ -147,20 +172,47 @@ exports.submitResponse = async (req, res) => {
       });
     }
 
-    const form = await pool.query(
-      "SELECT id FROM admin_forms WHERE id = $1",
+    const formRes = await pool.query(
+      "SELECT id, is_active, allow_multiple FROM admin_forms WHERE id = $1",
       [id]
     );
 
-    if (!form.rows.length) {
+    if (!formRes.rows.length) {
       return res.status(404).json({ success: false, message: "Form not found" });
     }
 
+    const form = formRes.rows[0];
+
+    if (form.is_active === false) {
+      return res.status(403).json({
+        success: false,
+        message: "This form is closed for responses"
+      });
+    }
+
+    const cleanKey = String(respondent_key || "").trim() || null;
+
+    if (form.allow_multiple === false && cleanKey) {
+      const dup = await pool.query(
+        `SELECT id FROM admin_form_responses
+         WHERE form_id = $1 AND respondent_key = $2
+         LIMIT 1`,
+        [id, cleanKey]
+      );
+      if (dup.rows.length > 0) {
+        return res.status(409).json({
+          success: false,
+          already_filled: true,
+          message: "You have already filled this form"
+        });
+      }
+    }
+
     const result = await pool.query(
-      `INSERT INTO admin_form_responses (form_id, respondent_name, answers)
-       VALUES ($1, $2, $3::jsonb)
-       RETURNING id, form_id, respondent_name, answers, submitted_at`,
-      [id, respondent_name || "Anonymous", JSON.stringify(answers)]
+      `INSERT INTO admin_form_responses (form_id, respondent_name, respondent_key, answers)
+       VALUES ($1, $2, $3, $4::jsonb)
+       RETURNING id, form_id, respondent_name, respondent_key, answers, submitted_at`,
+      [id, respondent_name || "Anonymous", cleanKey, JSON.stringify(answers)]
     );
 
     res.status(201).json({
@@ -179,7 +231,8 @@ exports.getFormResponses = async (req, res) => {
     const { id } = req.params;
 
     const result = await pool.query(
-      `SELECT * FROM admin_form_responses
+      `SELECT *
+       FROM admin_form_responses
        WHERE form_id = $1
        ORDER BY submitted_at DESC`,
       [id]

@@ -1,4 +1,3 @@
-
 const db = require("../db");
 
 // ======================================================
@@ -21,6 +20,8 @@ const MAX_ANSWER_LENGTH = 5000;
 const getStudentId = (req) => {
     const id =
         req.user?.id ||
+        req.user?.studentId ||
+        req.user?.student_id ||
         req.body?.studentId ||
         req.body?.student_id ||
         req.query?.studentId ||
@@ -34,9 +35,9 @@ const getStudentId = (req) => {
 };
 
 const sendError = (res, error, message) => {
-    console.error(message, error.message);
+    console.error(message, error?.message || error);
 
-    const status = Number(error.status);
+    const status = Number(error?.status);
 
     if ([429, 500, 502, 503, 504].includes(status)) {
         return res.status(503).json({
@@ -64,59 +65,77 @@ const getStudentClass = async (studentId) => {
 // GROQ AI SERVICE
 // ======================================================
 
-const callGroq = async (messages, maxTokens = 600) => {
+const callGroq = async (messages, maxTokens = 900, expectJson = false) => {
     if (!GROQ_API_KEY) {
         throw new Error("GROQ_API_KEY is missing");
     }
 
-    const controller = new AbortController();
-
-    const timeout = setTimeout(
-        () => controller.abort(),
-        30000
-    );
-
-    try {
-        const response = await fetch(
-            "https://api.groq.com/openai/v1/chat/completions",
-            {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    Authorization: `Bearer ${GROQ_API_KEY}`
-                },
-                body: JSON.stringify({
-                    model: GROQ_MODEL,
-                    messages,
-                    temperature: 0.7,
-                    max_tokens: maxTokens
-                }),
-                signal: controller.signal
-            }
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const controller = new AbortController();
+        const timeout = setTimeout(
+            () => controller.abort(),
+            30000
         );
 
-        const data = await response.json().catch(() => ({}));
+        try {
+            const payload = {
+                model: GROQ_MODEL,
+                messages,
+                temperature: 0.6,
+                max_tokens: maxTokens
+            };
 
-        if (!response.ok) {
-            const error = new Error(
-                data?.error?.message || "Groq API failed"
+            if (expectJson) {
+                payload.response_format = { type: "json_object" };
+            }
+
+            const response = await fetch(
+                "https://api.groq.com/openai/v1/chat/completions",
+                {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        Authorization: `Bearer ${GROQ_API_KEY}`
+                    },
+                    body: JSON.stringify(payload),
+                    signal: controller.signal
+                }
             );
 
-            error.status = response.status;
-            throw error;
+            const data = await response.json().catch(() => ({}));
+
+            if (!response.ok) {
+                const error = new Error(
+                    data?.error?.message || "Groq API failed"
+                );
+
+                error.status = response.status;
+                throw error;
+            }
+
+            const msg = data?.choices?.[0]?.message;
+            let content = "";
+
+            if (typeof msg?.content === "string" && msg.content.trim()) {
+                content = msg.content.trim();
+            } else if (Array.isArray(msg?.content)) {
+                content = msg.content
+                    .map((part) =>
+                        typeof part === "string" ? part : part?.text || ""
+                    )
+                    .join(" ")
+                    .trim();
+            }
+
+            if (content) {
+                return content;
+            }
+        } finally {
+            clearTimeout(timeout);
         }
-
-        const content = data?.choices?.[0]?.message?.content;
-
-        if (typeof content !== "string" || !content.trim()) {
-            throw new Error("Empty Groq response");
-        }
-
-        return content.trim();
-
-    } finally {
-        clearTimeout(timeout);
     }
+
+    throw new Error("Empty Groq response");
 };
 
 // ======================================================
@@ -168,8 +187,6 @@ const getVivaTopics = async (vivaId) => {
 // ======================================================
 
 const generateQuestion = async (viva, topics, history = []) => {
-
-    // Select a topic randomly, preferring less-covered topics.
     const topicCounts = {};
 
     topics.forEach(topic => {
@@ -243,18 +260,15 @@ Return:
         }
     ];
 
-    const content = await callGroq(messages, 500);
+    const content = await callGroq(messages, 900, true);
     const result = parseAIResponse(content);
 
-    const matchedTopic = topics.find(
-        topic =>
-            topic.toLowerCase() ===
-            String(result.topic || "").trim().toLowerCase()
-    );
-
-    if (!matchedTopic) {
-        throw new Error("AI generated an unassigned topic");
-    }
+    const matchedTopic =
+        topics.find(
+            topic =>
+                topic.toLowerCase() ===
+                String(result.topic || "").trim().toLowerCase()
+        ) || selectedTopic;
 
     const question = String(result.question || "").trim();
 
@@ -282,7 +296,6 @@ Return:
 // ======================================================
 
 const evaluateAnswer = async (question, answer, viva) => {
-
     const messages = [
         {
             role: "system",
@@ -327,7 +340,7 @@ Return:
         }
     ];
 
-    const content = await callGroq(messages, 400);
+    const content = await callGroq(messages, 900, true);
     const result = parseAIResponse(content);
 
     const score = Number(result.score);
@@ -441,7 +454,6 @@ exports.startViva = async (req, res) => {
             });
         }
 
-        // Resume an existing attempt.
         const existing = await db.query(
             `SELECT *
              FROM student_viva_attempts
@@ -500,14 +512,11 @@ exports.startViva = async (req, res) => {
         }
 
         const topics = await getVivaTopics(vivaId);
-
-        // Generate first question.
         const firstQuestion = await generateQuestion(viva, topics);
 
         client = await db.connect();
         await client.query("BEGIN");
 
-        // Lock viva to protect attempt limit.
         const lockedViva = await client.query(
             `SELECT *
              FROM admin_vivas
@@ -619,7 +628,8 @@ exports.submitVivaAnswer = async (req, res) => {
 
         if (
             typeof answer !== "string" ||
-            answer.length > MAX_ANSWER_LENGTH
+            !answer.trim() ||
+            answer.trim().length > MAX_ANSWER_LENGTH
         ) {
             return res.status(400).json({
                 success: false,
@@ -627,7 +637,6 @@ exports.submitVivaAnswer = async (req, res) => {
             });
         }
 
-        // Fetch current attempt and question.
         const result = await db.query(
             `SELECT
                 a.*,
@@ -663,7 +672,6 @@ exports.submitVivaAnswer = async (req, res) => {
         const question = attempt.current_question;
         const questionNumber = Number(attempt.current_question_number);
 
-        // Evaluate using Groq.
         const evaluation = await evaluateAnswer(
             question,
             answer.trim(),
@@ -673,7 +681,6 @@ exports.submitVivaAnswer = async (req, res) => {
         client = await db.connect();
         await client.query("BEGIN");
 
-        // Lock attempt and prevent duplicate submissions.
         const locked = await client.query(
             `SELECT *
              FROM student_viva_attempts
@@ -805,7 +812,6 @@ exports.getNextQuestion = async (req, res) => {
 
         const attempt = result.rows[0];
 
-        // Return existing question if already generated.
         if (attempt.current_question) {
             return res.json({
                 success: true,
@@ -829,7 +835,6 @@ exports.getNextQuestion = async (req, res) => {
             });
         }
 
-        // Get complete answer history.
         const historyResult = await db.query(
             `SELECT
                 question_number,
@@ -856,7 +861,6 @@ exports.getNextQuestion = async (req, res) => {
         client = await db.connect();
         await client.query("BEGIN");
 
-        // Save only if the question slot is still empty.
         const saved = await client.query(
             `UPDATE student_viva_attempts
              SET current_question = $1,
@@ -997,7 +1001,6 @@ exports.completeViva = async (req, res) => {
             });
         }
 
-        // Any unanswered questions will remain unattempted.
         const answersResult = await client.query(
             `SELECT
                 COUNT(*)::INTEGER AS answered_questions,
@@ -1163,25 +1166,21 @@ exports.getVivaReport = async (req, res) => {
             (sum, item) => sum + Number(item.score || 0),
             0
         );
-
         const maxScore = totalQuestions * MAX_SCORE;
-
-        const percentage = maxScore > 0
-            ? Math.round((totalScore / maxScore) * 10000) / 100
-            : 0;
 
         return res.json({
             success: true,
             report: {
-                ...attempt,
+                attempt,
+                answers,
                 totalQuestions,
                 answeredQuestions: answers.length,
-                unansweredQuestions: totalQuestions - answers.length,
                 totalScore,
                 maxScore,
-                percentage
-            },
-            answers
+                percentage: maxScore > 0
+                    ? Math.round((totalScore / maxScore) * 10000) / 100
+                    : 0
+            }
         });
 
     } catch (error) {

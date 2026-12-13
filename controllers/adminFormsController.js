@@ -1,14 +1,11 @@
-
 const pool = require("../db");
 
-// =====================================
 // 1. CREATE FORM
-// =====================================
 exports.createForm = async (req, res) => {
   try {
     const { title, description, questions } = req.body;
 
-    if (!title || !questions || !Array.isArray(questions)) {
+    if (!title || !Array.isArray(questions) || questions.length === 0) {
       return res.status(400).json({
         success: false,
         message: "Title and questions are required"
@@ -16,11 +13,10 @@ exports.createForm = async (req, res) => {
     }
 
     const result = await pool.query(
-      `INSERT INTO admin_forms
-       (title, description, questions)
-       VALUES ($1, $2, $3)
+      `INSERT INTO admin_forms (title, description, questions)
+       VALUES ($1, $2, $3::jsonb)
        RETURNING *`,
-      [title, description || "", JSON.stringify(questions)]
+      [title.trim(), description || "", JSON.stringify(questions)]
     );
 
     res.status(201).json({
@@ -28,28 +24,20 @@ exports.createForm = async (req, res) => {
       message: "Form created successfully",
       form: result.rows[0]
     });
-
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
-
-// =====================================
 // 2. GET ALL FORMS
-// =====================================
 exports.getAllForms = async (req, res) => {
   try {
     const result = await pool.query(`
-      SELECT 
+      SELECT
         f.*,
         COUNT(r.id)::INTEGER AS total_responses
       FROM admin_forms f
-      LEFT JOIN admin_form_responses r
-      ON f.id = r.form_id
+      LEFT JOIN admin_form_responses r ON f.id = r.form_id
       GROUP BY f.id
       ORDER BY f.created_at DESC
     `);
@@ -58,19 +46,12 @@ exports.getAllForms = async (req, res) => {
       success: true,
       forms: result.rows
     });
-
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
-
-// =====================================
 // 3. GET SINGLE FORM
-// =====================================
 exports.getFormById = async (req, res) => {
   try {
     const { id } = req.params;
@@ -81,29 +62,19 @@ exports.getFormById = async (req, res) => {
     );
 
     if (!result.rows.length) {
-      return res.status(404).json({
-        success: false,
-        message: "Form not found"
-      });
+      return res.status(404).json({ success: false, message: "Form not found" });
     }
 
     res.json({
       success: true,
       form: result.rows[0]
     });
-
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
-
-// =====================================
 // 4. UPDATE FORM
-// =====================================
 exports.updateForm = async (req, res) => {
   try {
     const { id } = req.params;
@@ -127,10 +98,7 @@ exports.updateForm = async (req, res) => {
     );
 
     if (!result.rows.length) {
-      return res.status(404).json({
-        success: false,
-        message: "Form not found"
-      });
+      return res.status(404).json({ success: false, message: "Form not found" });
     }
 
     res.json({
@@ -138,19 +106,12 @@ exports.updateForm = async (req, res) => {
       message: "Form updated successfully",
       form: result.rows[0]
     });
-
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
-
-// =====================================
-// 5. DELETE FORM + RESPONSES
-// =====================================
+// 5. DELETE FORM
 exports.deleteForm = async (req, res) => {
   try {
     const { id } = req.params;
@@ -161,29 +122,19 @@ exports.deleteForm = async (req, res) => {
     );
 
     if (!result.rows.length) {
-      return res.status(404).json({
-        success: false,
-        message: "Form not found"
-      });
+      return res.status(404).json({ success: false, message: "Form not found" });
     }
 
     res.json({
       success: true,
-      message: "Form and all its responses deleted successfully"
+      message: "Form deleted successfully"
     });
-
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
-
-// =====================================
-// 6. SUBMIT FORM RESPONSE
-// =====================================
+// 6. SUBMIT RESPONSE
 exports.submitResponse = async (req, res) => {
   try {
     const { id } = req.params;
@@ -192,58 +143,24 @@ exports.submitResponse = async (req, res) => {
     if (!answers || typeof answers !== "object" || Array.isArray(answers)) {
       return res.status(400).json({
         success: false,
-        message: "Valid answers are required"
+        message: "Valid answers object is required"
       });
     }
 
     const form = await pool.query(
-      "SELECT id, questions FROM admin_forms WHERE id = $1 AND is_active = TRUE",
+      "SELECT id FROM admin_forms WHERE id = $1",
       [id]
     );
 
     if (!form.rows.length) {
-      return res.status(404).json({
-        success: false,
-        message: "Form not found or inactive"
-      });
-    }
-
-    const questions = form.rows[0].questions;
-
-    const questionIds = new Set(questions.map(q => String(q.id)));
-
-    for (const key of Object.keys(answers)) {
-      if (!questionIds.has(key)) {
-        return res.status(400).json({
-          success: false,
-          message: `Invalid question ID: ${key}`
-        });
-      }
-    }
-
-    const missingRequired = questions.some(q =>
-      q.required &&
-      (
-        answers[q.id] === undefined ||
-        answers[q.id] === null ||
-        answers[q.id] === "" ||
-        (Array.isArray(answers[q.id]) && answers[q.id].length === 0)
-      )
-    );
-
-    if (missingRequired) {
-      return res.status(400).json({
-        success: false,
-        message: "Please answer all required questions"
-      });
+      return res.status(404).json({ success: false, message: "Form not found" });
     }
 
     const result = await pool.query(
-      `INSERT INTO admin_form_responses
-       (form_id, respondent_name, answers)
-       VALUES ($1, $2, $3)
-       RETURNING id, form_id, submitted_at`,
-      [id, respondent_name || null, JSON.stringify(answers)]
+      `INSERT INTO admin_form_responses (form_id, respondent_name, answers)
+       VALUES ($1, $2, $3::jsonb)
+       RETURNING id, form_id, respondent_name, answers, submitted_at`,
+      [id, respondent_name || "Anonymous", JSON.stringify(answers)]
     );
 
     res.status(201).json({
@@ -251,26 +168,18 @@ exports.submitResponse = async (req, res) => {
       message: "Response submitted successfully",
       response: result.rows[0]
     });
-
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
-
-// =====================================
 // 7. GET FORM RESPONSES
-// =====================================
 exports.getFormResponses = async (req, res) => {
   try {
     const { id } = req.params;
 
     const result = await pool.query(
-      `SELECT *
-       FROM admin_form_responses
+      `SELECT * FROM admin_form_responses
        WHERE form_id = $1
        ORDER BY submitted_at DESC`,
       [id]
@@ -281,46 +190,30 @@ exports.getFormResponses = async (req, res) => {
       total: result.rows.length,
       responses: result.rows
     });
-
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
-
-// =====================================
-// 8. DELETE INDIVIDUAL RESPONSE
-// =====================================
+// 8. DELETE RESPONSE
 exports.deleteResponse = async (req, res) => {
   try {
     const { responseId } = req.params;
 
     const result = await pool.query(
-      `DELETE FROM admin_form_responses
-       WHERE id = $1
-       RETURNING id`,
+      "DELETE FROM admin_form_responses WHERE id = $1 RETURNING id",
       [responseId]
     );
 
     if (!result.rows.length) {
-      return res.status(404).json({
-        success: false,
-        message: "Response not found"
-      });
+      return res.status(404).json({ success: false, message: "Response not found" });
     }
 
     res.json({
       success: true,
       message: "Response deleted successfully"
     });
-
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
+    res.status(500).json({ success: false, message: error.message });
   }
 };

@@ -1,4 +1,3 @@
-
 const express = require("express");
 const router = express.Router();
 
@@ -13,18 +12,16 @@ const {
   deleteResponse
 } = require("../controllers/adminFormsController");
 
-// Admin routes
-router.post("/", createForm);
-router.get("/", getAllForms);
-router.get("/:id", getFormById);
-router.put("/:id", updateForm);
-router.delete("/:id", deleteForm);
+// Forms routes
+router.post("/create", createForm);
+router.get("/all-forms", getAllForms);
+router.get("/form/:id", getFormById);
+router.put("/update/:id", updateForm);
+router.delete("/delete/:id", deleteForm);
 
-// Public form submission
-router.post("/:id/submit", submitResponse);
-
-// Admin response management
-router.get("/:id/responses", getFormResponses);
-router.delete("/responses/:responseId", deleteResponse);
+// Responses routes
+router.post("/form/:id/submit", submitResponse);
+router.get("/form/:id/responses", getFormResponses);
+router.delete("/response/:responseId", deleteResponse);
 
 module.exports = router;

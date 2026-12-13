@@ -50,4 +50,7 @@ router.get(
     studentViva.getVivaReport
 );
 
+router.post("/attempt/:attemptId/snapshot", studentViva.uploadVivaSnapshot);
+router.delete("/attempt/:attemptId/snapshots", studentViva.deleteVivaSnapshots);
+
 module.exports = router;

@@ -1,4 +1,5 @@
 const db = require("../db");
+const { createClient } = require("@supabase/supabase-js");
 
 // ======================================================
 // CONFIGURATION
@@ -9,9 +10,16 @@ const GROQ_MODEL = (
     process.env.GROQ_MODEL || "openai/gpt-oss-20b"
 ).trim();
 
-const MAX_SCORE = 10;
+const DEFAULT_MAX_SCORE = 10;
 const MAX_QUESTIONS = 50;
 const MAX_ANSWER_LENGTH = 5000;
+
+const supabase = createClient(
+    process.env.SUPABASE_URL,
+    process.env.SUPABASE_SERVICE_ROLE_KEY
+);
+
+const BUCKET = "assignments";
 
 // ======================================================
 // COMMON HELPERS
@@ -32,6 +40,21 @@ const getStudentId = (req) => {
     return Number.isInteger(studentId) && studentId > 0
         ? studentId
         : null;
+};
+
+const getQuestionMaxScore = (viva) => {
+    const perQ = Number(viva?.marks_per_question ?? viva?.question_marks);
+    if (Number.isFinite(perQ) && perQ > 0) {
+        return Math.round(perQ * 100) / 100;
+    }
+
+    const totalMarks = Number(viva?.total_marks ?? viva?.max_marks);
+    const totalQ = Number(viva?.total_questions);
+    if (Number.isFinite(totalMarks) && totalMarks > 0 && Number.isInteger(totalQ) && totalQ > 0) {
+        return Math.round((totalMarks / totalQ) * 100) / 100;
+    }
+
+    return DEFAULT_MAX_SCORE;
 };
 
 const sendError = (res, error, message) => {
@@ -59,6 +82,75 @@ const getStudentClass = async (studentId) => {
     );
 
     return result.rows[0]?.class || null;
+};
+
+// ======================================================
+// SUPABASE PHOTO UPLOAD & DELETE HELPERS ("assignments")
+// ======================================================
+
+const uploadSnapshotToAssignmentsBucket = async ({
+    attemptId,
+    studentId,
+    questionNumber,
+    imageBase64
+}) => {
+    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+        throw new Error("Supabase credentials missing");
+    }
+
+    const cleanBase64 = String(imageBase64 || "")
+        .replace(/^data:image\/\w+;base64,/, "")
+        .trim();
+
+    if (!cleanBase64) {
+        throw new Error("Invalid snapshot image data");
+    }
+
+    const buffer = Buffer.from(cleanBase64, "base64");
+    const filePath = `viva-snapshots/student-${studentId}/attempt-${attemptId}/q${questionNumber || 0}-${Date.now()}.jpg`;
+
+    const { error: uploadError } = await supabase.storage
+        .from(BUCKET)
+        .upload(filePath, buffer, {
+            contentType: "image/jpeg",
+            upsert: false
+        });
+
+    if (uploadError) {
+        throw new Error(uploadError.message || "Supabase upload failed");
+    }
+
+    const { data: publicUrlData } = supabase.storage
+        .from(BUCKET)
+        .getPublicUrl(filePath);
+
+    return {
+        path: filePath,
+        url: publicUrlData?.publicUrl || ""
+    };
+};
+
+const deleteSnapshotsFromAssignmentsBucket = async (paths = []) => {
+    const validPaths = (Array.isArray(paths) ? paths : [])
+        .map((p) => String(p || "").trim())
+        .filter(Boolean);
+
+    if (!validPaths.length) {
+        return { deletedCount: 0, paths: [] };
+    }
+
+    const { error } = await supabase.storage
+        .from(BUCKET)
+        .remove(validPaths);
+
+    if (error) {
+        throw new Error(error.message || "Failed to delete photos from bucket");
+    }
+
+    return {
+        deletedCount: validPaths.length,
+        paths: validPaths
+    };
 };
 
 // ======================================================
@@ -292,27 +384,27 @@ Return:
 };
 
 // ======================================================
-// EVALUATE STUDENT ANSWER
+// EVALUATE STUDENT ANSWER (FAIR GRADING + EXPECTED ANSWER)
 // ======================================================
 
 const evaluateAnswer = async (question, answer, viva) => {
+    const questionMaxScore = getQuestionMaxScore(viva);
+
     const messages = [
         {
             role: "system",
             content: `
-You are an experienced and fair school viva examiner.
+You are a friendly, encouraging, and fair school viva examiner.
 
-Evaluate the student's answer out of 10.
+Evaluate the student's answer out of ${questionMaxScore}.
 
 Rules:
-1. Give marks according to factual correctness.
-2. Give partial marks for partially correct answers.
-3. Accept short but accurate answers.
-4. Do not require unnecessarily lengthy answers.
-5. Give zero for completely unrelated answers.
-6. Empty answers receive zero marks.
-7. Never give marks merely for attempting an answer.
-8. Feedback should be short and constructive.
+1. Avoid overly strict grading or exact-wording demands.
+2. If the student gives a related, relevant, or partially correct point (even without exact textbook wording), award fair partial marks (for example, around 25% to 45% of ${questionMaxScore} when a relevant concept or related point is mentioned).
+3. Accept short, spoken, or simple answers if the core idea is understandable.
+4. Only award 0 if the answer is completely empty or completely off-topic/unrelated.
+5. Feedback must be short, friendly, and constructive like a helpful viva teacher.
+6. Also provide "expectedAnswer": a concise, clear model/correct answer for the student to learn from.
 
 Return ONLY valid JSON.
 `
@@ -323,6 +415,7 @@ Return ONLY valid JSON.
 Class: ${viva.class_name}
 Subject: ${viva.subject}
 Difficulty: ${viva.difficulty}
+Maximum Marks for this Question: ${questionMaxScore}
 
 Question:
 ${question}
@@ -332,8 +425,9 @@ ${answer || "[No answer provided]"}
 
 Return:
 {
-    "score": 7,
-    "feedback": "Your answer is mostly correct.",
+    "score": 3,
+    "feedback": "Good related attempt! You touched on the key idea; adding a bit more detail will boost your score.",
+    "expectedAnswer": "Concise accurate answer for this question.",
     "isCorrect": true
 }
 `
@@ -348,7 +442,7 @@ Return:
     if (
         !Number.isFinite(score) ||
         score < 0 ||
-        score > MAX_SCORE ||
+        score > questionMaxScore ||
         typeof result.feedback !== "string" ||
         typeof result.isCorrect !== "boolean"
     ) {
@@ -357,7 +451,9 @@ Return:
 
     return {
         score: Math.round(score * 100) / 100,
+        maxScore: questionMaxScore,
         feedback: result.feedback.trim(),
+        expectedAnswer: String(result.expectedAnswer || "").trim(),
         isCorrect: result.isCorrect
     };
 };
@@ -410,12 +506,23 @@ exports.getAvailableVivas = async (req, res) => {
             [className]
         );
 
+        const vivasWithMarks = result.rows.map((row) => ({
+            ...row,
+            question_max_score: getQuestionMaxScore(row),
+            total_max_score:
+                Math.round(
+                    getQuestionMaxScore(row) *
+                        (Number(row.total_questions) || 0) *
+                        100
+                ) / 100
+        }));
+
         return res.json({
             success: true,
             studentId,
             studentClass: className,
-            total: result.rows.length,
-            vivas: result.rows
+            total: vivasWithMarks.length,
+            vivas: vivasWithMarks
         });
 
     } catch (error) {
@@ -455,18 +562,20 @@ exports.startViva = async (req, res) => {
         }
 
         const existing = await db.query(
-            `SELECT *
-             FROM student_viva_attempts
-             WHERE viva_id = $1
-               AND student_id = $2
-               AND status = 'In Progress'
-             ORDER BY id DESC
+            `SELECT a.*, v.total_marks, v.marks_per_question
+             FROM student_viva_attempts a
+             JOIN admin_vivas v ON v.id = a.viva_id
+             WHERE a.viva_id = $1
+               AND a.student_id = $2
+               AND a.status = 'In Progress'
+             ORDER BY a.id DESC
              LIMIT 1`,
             [vivaId, studentId]
         );
 
         if (existing.rows.length) {
             const attempt = existing.rows[0];
+            const perQMax = getQuestionMaxScore(attempt);
 
             return res.json({
                 success: true,
@@ -476,6 +585,10 @@ exports.startViva = async (req, res) => {
                 topic: attempt.current_topic,
                 questionNumber: attempt.current_question_number,
                 totalQuestions: attempt.total_questions,
+                questionMaxScore: perQMax,
+                totalMaxScore:
+                    Math.round(perQMax * Number(attempt.total_questions) * 100) /
+                    100,
                 needsNextQuestion: !attempt.current_question
             });
         }
@@ -513,6 +626,7 @@ exports.startViva = async (req, res) => {
 
         const topics = await getVivaTopics(vivaId);
         const firstQuestion = await generateQuestion(viva, topics);
+        const perQMax = getQuestionMaxScore(viva);
 
         client = await db.connect();
         await client.query("BEGIN");
@@ -588,7 +702,10 @@ exports.startViva = async (req, res) => {
             question: firstQuestion.question,
             topic: firstQuestion.topic,
             questionNumber: 1,
-            totalQuestions
+            totalQuestions,
+            questionMaxScore: perQMax,
+            totalMaxScore:
+                Math.round(perQMax * totalQuestions * 100) / 100
         });
 
     } catch (error) {
@@ -643,6 +760,8 @@ exports.submitVivaAnswer = async (req, res) => {
                 v.subject,
                 v.class_name,
                 v.difficulty,
+                v.total_marks,
+                v.marks_per_question,
                 v.end_date
              FROM student_viva_attempts a
              JOIN admin_vivas v ON v.id = a.viva_id
@@ -671,6 +790,7 @@ exports.submitVivaAnswer = async (req, res) => {
 
         const question = attempt.current_question;
         const questionNumber = Number(attempt.current_question_number);
+        const questionMaxScore = getQuestionMaxScore(attempt);
 
         const evaluation = await evaluateAnswer(
             question,
@@ -724,7 +844,7 @@ exports.submitVivaAnswer = async (req, res) => {
                 question,
                 answer.trim(),
                 evaluation.score,
-                MAX_SCORE,
+                questionMaxScore,
                 evaluation.feedback,
                 evaluation.isCorrect
             ]
@@ -766,6 +886,134 @@ exports.submitVivaAnswer = async (req, res) => {
 };
 
 // ======================================================
+// 3B. UPLOAD PROCTOR SNAPSHOT TO SUPABASE ("assignments")
+// ======================================================
+
+exports.uploadVivaSnapshot = async (req, res) => {
+    try {
+        const studentId = getStudentId(req);
+        const attemptId = Number(req.params.attemptId);
+        const imageBase64 = req.body?.imageBase64 || req.body?.image;
+        const questionNumber = Number(req.body?.questionNumber || 0);
+
+        if (
+            !studentId ||
+            !Number.isInteger(attemptId) ||
+            attemptId <= 0 ||
+            !imageBase64
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid studentId, attemptId, and imageBase64 are required"
+            });
+        }
+
+        const attemptCheck = await db.query(
+            `SELECT id, viva_id
+             FROM student_viva_attempts
+             WHERE id = $1 AND student_id = $2`,
+            [attemptId, studentId]
+        );
+
+        if (!attemptCheck.rows.length) {
+            return res.status(404).json({
+                success: false,
+                message: "Viva attempt not found"
+            });
+        }
+
+        const uploaded = await uploadSnapshotToAssignmentsBucket({
+            attemptId,
+            studentId,
+            questionNumber,
+            imageBase64
+        });
+
+        try {
+            await db.query(
+                `INSERT INTO viva_proctor_snapshots
+                 (attempt_id, student_id, viva_id, question_number, storage_path, public_url)
+                 VALUES ($1, $2, $3, $4, $5, $6)`,
+                [
+                    attemptId,
+                    studentId,
+                    attemptCheck.rows[0].viva_id,
+                    questionNumber,
+                    uploaded.path,
+                    uploaded.url
+                ]
+            );
+        } catch {
+            // Table optional if not yet created; bucket upload already succeeded
+        }
+
+        return res.status(201).json({
+            success: true,
+            message: "Snapshot uploaded to assignments bucket",
+            snapshot: uploaded
+        });
+    } catch (error) {
+        return sendError(res, error, "Unable to upload proctor snapshot");
+    }
+};
+
+// ======================================================
+// 3C. DELETE PROCTOR SNAPSHOTS FROM SUPABASE ("assignments")
+// ======================================================
+
+exports.deleteVivaSnapshots = async (req, res) => {
+    try {
+        const attemptId = Number(req.params.attemptId);
+        let paths = Array.isArray(req.body?.paths) ? req.body.paths : [];
+
+        if (!paths.length && Number.isInteger(attemptId) && attemptId > 0) {
+            try {
+                const rows = await db.query(
+                    `SELECT storage_path
+                     FROM viva_proctor_snapshots
+                     WHERE attempt_id = $1`,
+                    [attemptId]
+                );
+                paths = rows.rows.map((r) => r.storage_path).filter(Boolean);
+            } catch {
+                // ignore if table absent
+            }
+        }
+
+        if (!paths.length && Number.isInteger(attemptId) && attemptId > 0) {
+            const folderPrefix = `viva-snapshots`;
+            const { data: listed } = await supabase.storage
+                .from(BUCKET)
+                .list(folderPrefix, { limit: 200 });
+
+            if (Array.isArray(listed)) {
+                paths = listed
+                    .filter((f) => f?.name)
+                    .map((f) => `${folderPrefix}/${f.name}`);
+            }
+        }
+
+        const result = await deleteSnapshotsFromAssignmentsBucket(paths);
+
+        if (Number.isInteger(attemptId) && attemptId > 0 && result.paths.length) {
+            await db.query(
+                `DELETE FROM viva_proctor_snapshots
+                 WHERE attempt_id = $1 AND storage_path = ANY($2::text[])`,
+                [attemptId, result.paths]
+            ).catch(() => {});
+        }
+
+        return res.json({
+            success: true,
+            message: "Snapshots deleted from assignments bucket",
+            ...result
+        });
+    } catch (error) {
+        return sendError(res, error, "Unable to delete snapshots");
+    }
+};
+
+// ======================================================
 // 4. GET NEXT QUESTION
 // ======================================================
 
@@ -793,6 +1041,8 @@ exports.getNextQuestion = async (req, res) => {
                 v.subject,
                 v.class_name,
                 v.difficulty,
+                v.total_marks,
+                v.marks_per_question,
                 v.end_date
              FROM student_viva_attempts a
              JOIN admin_vivas v ON v.id = a.viva_id
@@ -811,6 +1061,7 @@ exports.getNextQuestion = async (req, res) => {
         }
 
         const attempt = result.rows[0];
+        const perQMax = getQuestionMaxScore(attempt);
 
         if (attempt.current_question) {
             return res.json({
@@ -820,7 +1071,8 @@ exports.getNextQuestion = async (req, res) => {
                 question: attempt.current_question,
                 topic: attempt.current_topic,
                 questionNumber: attempt.current_question_number,
-                totalQuestions: attempt.total_questions
+                totalQuestions: attempt.total_questions,
+                questionMaxScore: perQMax
             });
         }
 
@@ -908,7 +1160,8 @@ exports.getNextQuestion = async (req, res) => {
                 question: current.current_question,
                 topic: current.current_topic,
                 questionNumber: current.current_question_number,
-                totalQuestions: current.total_questions
+                totalQuestions: current.total_questions,
+                questionMaxScore: perQMax
             });
         }
 
@@ -922,7 +1175,8 @@ exports.getNextQuestion = async (req, res) => {
             question: nextQuestion.question,
             topic: nextQuestion.topic,
             questionNumber: nextNumber,
-            totalQuestions: attempt.total_questions
+            totalQuestions: attempt.total_questions,
+            questionMaxScore: perQMax
         });
 
     } catch (error) {
@@ -963,10 +1217,11 @@ exports.completeViva = async (req, res) => {
         await client.query("BEGIN");
 
         const attemptResult = await client.query(
-            `SELECT *
-             FROM student_viva_attempts
-             WHERE id = $1 AND student_id = $2
-             FOR UPDATE`,
+            `SELECT a.*, v.total_marks, v.marks_per_question
+             FROM student_viva_attempts a
+             JOIN admin_vivas v ON v.id = a.viva_id
+             WHERE a.id = $1 AND a.student_id = $2
+             FOR UPDATE OF a`,
             [attemptId, studentId]
         );
 
@@ -1015,10 +1270,10 @@ exports.completeViva = async (req, res) => {
         );
 
         const totalQuestions = Number(attempt.total_questions);
+        const perQMax = getQuestionMaxScore(attempt);
 
-        const totalScore = Number(
-            answersResult.rows[0].total_score
-        );
+        const totalScore =
+            Math.round(Number(answersResult.rows[0].total_score) * 100) / 100;
 
         const updated = await client.query(
             `UPDATE student_viva_attempts
@@ -1041,7 +1296,7 @@ exports.completeViva = async (req, res) => {
 
         await client.query("COMMIT");
 
-        const maxScore = totalQuestions * MAX_SCORE;
+        const maxScore = Math.round(totalQuestions * perQMax * 100) / 100;
 
         return res.json({
             success: true,
@@ -1051,6 +1306,7 @@ exports.completeViva = async (req, res) => {
             answeredQuestions,
             unansweredQuestions: totalQuestions - answeredQuestions,
             totalQuestions,
+            questionMaxScore: perQMax,
             totalScore,
             maxScore,
             percentage: maxScore > 0
@@ -1111,7 +1367,7 @@ exports.getVivaHistory = async (req, res) => {
 };
 
 // ======================================================
-// 7. GET VIVA REPORT
+// 7. GET VIVA REPORT (WITH SNAPSHOTS FOR ADMIN/REVIEW)
 // ======================================================
 
 exports.getVivaReport = async (req, res) => {
@@ -1136,7 +1392,9 @@ exports.getVivaReport = async (req, res) => {
                 v.title,
                 v.subject,
                 v.class_name,
-                v.difficulty
+                v.difficulty,
+                v.total_marks,
+                v.marks_per_question
              FROM student_viva_attempts a
              JOIN admin_vivas v ON v.id = a.viva_id
              WHERE a.id = $1 AND a.student_id = $2`,
@@ -1158,23 +1416,41 @@ exports.getVivaReport = async (req, res) => {
             [attemptId]
         );
 
+        let snapshots = [];
+        try {
+            const snapRes = await db.query(
+                `SELECT id, question_number, storage_path, public_url, created_at
+                 FROM viva_proctor_snapshots
+                 WHERE attempt_id = $1
+                 ORDER BY id ASC`,
+                [attemptId]
+            );
+            snapshots = snapRes.rows;
+        } catch {
+            snapshots = [];
+        }
+
         const attempt = attemptResult.rows[0];
         const answers = answersResult.rows;
+        const perQMax = getQuestionMaxScore(attempt);
 
         const totalQuestions = Number(attempt.total_questions);
-        const totalScore = answers.reduce(
-            (sum, item) => sum + Number(item.score || 0),
-            0
-        );
-        const maxScore = totalQuestions * MAX_SCORE;
+        const totalScore =
+            Math.round(
+                answers.reduce((sum, item) => sum + Number(item.score || 0), 0) *
+                    100
+            ) / 100;
+        const maxScore = Math.round(totalQuestions * perQMax * 100) / 100;
 
         return res.json({
             success: true,
             report: {
                 attempt,
                 answers,
+                snapshots,
                 totalQuestions,
                 answeredQuestions: answers.length,
+                questionMaxScore: perQMax,
                 totalScore,
                 maxScore,
                 percentage: maxScore > 0

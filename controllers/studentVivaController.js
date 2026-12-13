@@ -375,34 +375,33 @@ Return:
 // ======================================================
 
 const evaluateAnswer = async (question, answer, viva) => {
-    const questionMaxScore = getQuestionMaxScore(viva);
+  const questionMaxScore = getQuestionMaxScore(viva);
 
-    const messages = [
-        {
-            role: "system",
-            content: `
-You are a friendly, encouraging, and fair school viva examiner.
+  const messages = [
+    {
+      role: "system",
+      content: `
+You are a friendly, fair, and time-saving viva examiner.
+Evaluate the student's answer out of ${questionMaxScore} marks.
 
-Evaluate the student's answer out of ${questionMaxScore}.
-
-Rules:
-1. Avoid overly strict grading or exact-wording demands.
-2. If the student gives a related, relevant, or partially correct point (even without exact textbook wording), award fair partial marks (for example, around 25% to 45% of ${questionMaxScore} when a relevant concept or related point is mentioned).
-3. Accept short, spoken, or simple answers if the core idea is understandable.
-4. Only award 0 if the answer is completely empty or completely off-topic/unrelated.
-5. Feedback must be short, friendly, and constructive like a helpful viva teacher.
-6. Also provide "expectedAnswer": a concise, clear model/correct answer for the student to learn from.
+Grading Rules:
+1. Do NOT be overly strict about exact wording, grammar, or rigid structure.
+2. Judge by logic, understanding, and relevance.
+3. If the student mentions a related incident, event, date/year, example, or partial/related point that connects to the topic, award fair marks (typically 25% to 50% of ${questionMaxScore} for related/partial logic, and higher if mostly accurate).
+4. Award 0 ONLY if the answer is empty/blank or completely off-topic with zero connection.
+5. Keep "feedback" very short, direct, and friendly (1 to 2 crisp sentences). Do NOT write long paragraphs or waste time.
+6. Keep "expectedAnswer" brief and clear (1 short sentence).
 
 Return ONLY valid JSON.
 `
-        },
-        {
-            role: "user",
-            content: `
-Class: ${viva.class_name}
-Subject: ${viva.subject}
-Difficulty: ${viva.difficulty}
-Maximum Marks for this Question: ${questionMaxScore}
+    },
+    {
+      role: "user",
+      content: `
+Class: ${viva.class_name || "N/A"}
+Subject: ${viva.subject || "General"}
+Difficulty: ${viva.difficulty || "Medium"}
+Maximum Marks: ${questionMaxScore}
 
 Question:
 ${question}
@@ -410,41 +409,39 @@ ${question}
 Student Answer:
 ${answer || "[No answer provided]"}
 
-Return:
+Return ONLY JSON in this exact format:
 {
-    "score": 3,
-    "feedback": "Good related attempt! You touched on the key idea; adding a bit more detail will boost your score.",
-    "expectedAnswer": "Concise accurate answer for this question.",
-    "isCorrect": true
+  "score": 4,
+  "feedback": "Good related point and logic. A bit more detail will make it even stronger.",
+  "expectedAnswer": "Short accurate answer.",
+  "isCorrect": true
 }
 `
-        }
-    ];
-
-    const content = await callGroq(messages, 900, true);
-    const result = parseAIResponse(content);
-
-    const score = Number(result.score);
-
-    if (
-        !Number.isFinite(score) ||
-        score < 0 ||
-        score > questionMaxScore ||
-        typeof result.feedback !== "string" ||
-        typeof result.isCorrect !== "boolean"
-    ) {
-        throw new Error("Invalid AI evaluation");
     }
+  ];
 
-    return {
-        score: Math.round(score * 100) / 100,
-        maxScore: questionMaxScore,
-        feedback: result.feedback.trim(),
-        expectedAnswer: String(result.expectedAnswer || "").trim(),
-        isCorrect: result.isCorrect
-    };
+  const content = await callGroq(messages, 450, true);
+  const result = parseAIResponse(content);
+
+  const rawScore = Number(result.score);
+  if (
+    !Number.isFinite(rawScore) ||
+    typeof result.feedback !== "string" ||
+    typeof result.isCorrect !== "boolean"
+  ) {
+    throw new Error("Invalid AI evaluation");
+  }
+
+  const clampedScore = Math.min(questionMaxScore, Math.max(0, rawScore));
+
+  return {
+    score: Math.round(clampedScore * 100) / 100,
+    maxScore: questionMaxScore,
+    feedback: result.feedback.trim(),
+    expectedAnswer: String(result.expectedAnswer || "").trim(),
+    isCorrect: result.isCorrect
+  };
 };
-
 // ======================================================
 // 1. GET AVAILABLE VIVAS
 // ======================================================

@@ -1,4 +1,3 @@
-
 const db = require("../db");
 
 // ======================================================
@@ -14,22 +13,24 @@ const normalizeTopics = (topics) => {
         throw new Error("At least one topic is required");
     }
 
-    if (!topics.every(t => typeof t === "string")) {
-        throw new Error("All topics must be text");
-    }
+    const extracted = topics.map((t) => {
+        if (typeof t === "string") return t.trim();
+        if (t && typeof t === "object") {
+            return String(t.topic_name ?? t.topicName ?? t.name ?? "").trim();
+        }
+        return "";
+    });
 
-    const cleanTopics = topics
-        .map(t => t.trim())
-        .filter(Boolean);
+    const cleanTopics = extracted.filter(Boolean);
 
     if (
-        cleanTopics.length !== topics.length ||
+        cleanTopics.length === 0 ||
+        cleanTopics.length !== extracted.length ||
         new Set(cleanTopics).size !== cleanTopics.length
     ) {
         throw new Error("Invalid or duplicate topics");
     }
 
-    // No fixed character limit on topic content
     return cleanTopics;
 };
 
@@ -85,26 +86,20 @@ exports.createViva = async (req, res) => {
             status = "Active"
         } = req.body;
 
-        const finalClassName = className || class_name;
+        const finalClassName = (className || class_name || "").trim();
+        const finalSubject = (subject || "").trim();
         const finalStartDate = startDate || start_date;
         const finalEndDate = endDate || end_date;
 
-        const finalTotalQuestions =
-            Number(totalQuestions ?? total_questions ?? 10);
-
-        const finalDuration =
-            Number(durationMinutes ?? duration_minutes ?? 10);
-
-        const finalAttemptLimit =
-            Number(attemptLimit ?? attempt_limit ?? 1);
+        const finalTotalQuestions = Number(totalQuestions ?? total_questions ?? 10);
+        const finalDuration = Number(durationMinutes ?? duration_minutes ?? 10);
+        const finalAttemptLimit = Number(attemptLimit ?? attempt_limit ?? 1);
 
         if (
             typeof title !== "string" ||
             !title.trim() ||
-            typeof finalClassName !== "string" ||
-            !finalClassName.trim() ||
-            typeof subject !== "string" ||
-            !subject.trim() ||
+            !finalClassName ||
+            !finalSubject ||
             !finalStartDate ||
             !finalEndDate
         ) {
@@ -114,33 +109,43 @@ exports.createViva = async (req, res) => {
             });
         }
 
-        if (
-            finalClassName.length > 30 ||
-            subject.trim().length > 100
-        ) {
+        if (finalClassName.length > 30 || finalSubject.length > 100) {
             return res.status(400).json({
                 success: false,
                 message: "Class name or subject exceeds database column limit"
             });
         }
 
-        const cleanTopics = normalizeTopics(topics);
+        let cleanTopics;
+        try {
+            cleanTopics = normalizeTopics(topics);
+        } catch (topicErr) {
+            return res.status(400).json({
+                success: false,
+                message: topicErr.message || "Invalid topics"
+            });
+        }
 
-        if (
-            new Date(finalEndDate) < new Date(finalStartDate)
-        ) {
+        if (new Date(finalEndDate) < new Date(finalStartDate)) {
             return res.status(400).json({
                 success: false,
                 message: "End date cannot be before start date"
             });
         }
 
-        validateVivaSettings({
-            totalQuestions: finalTotalQuestions,
-            duration: finalDuration,
-            attemptLimit: finalAttemptLimit,
-            difficulty
-        });
+        try {
+            validateVivaSettings({
+                totalQuestions: finalTotalQuestions,
+                duration: finalDuration,
+                attemptLimit: finalAttemptLimit,
+                difficulty
+            });
+        } catch (valErr) {
+            return res.status(400).json({
+                success: false,
+                message: valErr.message || "Invalid viva settings"
+            });
+        }
 
         if (!["Draft", "Active", "Inactive"].includes(status)) {
             return res.status(400).json({
@@ -150,7 +155,6 @@ exports.createViva = async (req, res) => {
         }
 
         client = await db.connect();
-
         await client.query("BEGIN");
 
         const vivaResult = await client.query(
@@ -172,9 +176,11 @@ exports.createViva = async (req, res) => {
             RETURNING *`,
             [
                 title.trim(),
-                finalClassName.trim(),
-                subject.trim(),
-                description || null,
+                finalClassName,
+                finalSubject,
+                typeof description === "string" && description.trim()
+                    ? description.trim()
+                    : null,
                 finalStartDate,
                 finalEndDate,
                 finalTotalQuestions,
@@ -190,9 +196,8 @@ exports.createViva = async (req, res) => {
 
         for (const topic of cleanTopics) {
             await client.query(
-                `INSERT INTO admin_viva_topics
-                (viva_id, topic_name)
-                VALUES ($1, $2)`,
+                `INSERT INTO admin_viva_topics (viva_id, topic_name)
+                 VALUES ($1, $2)`,
                 [vivaId, topic]
             );
         }
@@ -202,10 +207,12 @@ exports.createViva = async (req, res) => {
         return res.status(201).json({
             success: true,
             message: "Viva created successfully",
-            viva: vivaResult.rows[0],
+            viva: {
+                ...vivaResult.rows[0],
+                topics: cleanTopics
+            },
             topics: cleanTopics
         });
-
     } catch (error) {
         if (client) {
             await client.query("ROLLBACK").catch(() => {});
@@ -218,12 +225,10 @@ exports.createViva = async (req, res) => {
             message: "Unable to create viva",
             error: error.message
         });
-
     } finally {
         if (client) client.release();
     }
 };
-
 
 // ======================================================
 // 2. GET ALL VIVAS
@@ -254,7 +259,6 @@ exports.getAllVivas = async (req, res) => {
             success: true,
             vivas: result.rows
         });
-
     } catch (error) {
         console.error("Get All Vivas:", error);
 
@@ -265,13 +269,20 @@ exports.getAllVivas = async (req, res) => {
     }
 };
 
-
 // ======================================================
 // 3. GET SINGLE VIVA
 // ======================================================
 
 exports.getVivaById = async (req, res) => {
     try {
+        const vivaId = Number(req.params.id);
+        if (!Number.isInteger(vivaId) || vivaId <= 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid viva ID"
+            });
+        }
+
         const result = await db.query(
             `SELECT
                 v.*,
@@ -289,7 +300,7 @@ exports.getVivaById = async (req, res) => {
                 ON t.viva_id = v.id
              WHERE v.id = $1
              GROUP BY v.id`,
-            [req.params.id]
+            [vivaId]
         );
 
         if (!result.rows.length) {
@@ -303,7 +314,6 @@ exports.getVivaById = async (req, res) => {
             success: true,
             viva: result.rows[0]
         });
-
     } catch (error) {
         console.error("Get Viva:", error);
 
@@ -313,7 +323,6 @@ exports.getVivaById = async (req, res) => {
         });
     }
 };
-
 
 // ======================================================
 // 4. UPDATE VIVA
@@ -338,8 +347,6 @@ exports.updateViva = async (req, res) => {
             subject,
             description,
             topics,
-            aiPrompt,
-            ai_prompt,
             startDate,
             start_date,
             endDate,
@@ -354,12 +361,11 @@ exports.updateViva = async (req, res) => {
             status
         } = req.body;
 
-        const finalClassName = (className ?? class_name ?? "").trim();
-        const finalSubject = (subject ?? "").trim();
+        const finalClassName = String(className ?? class_name ?? "").trim();
+        const finalSubject = String(subject ?? "").trim();
         const finalStartDate = startDate ?? start_date;
         const finalEndDate = endDate ?? end_date;
-        const finalAiPrompt = aiPrompt ?? ai_prompt ?? null;
-        const finalStatus = (status ?? "Draft").trim();
+        const finalStatus = String(status ?? "Draft").trim();
 
         const finalTotalQuestions = Number(totalQuestions ?? total_questions);
         const finalDuration = Number(durationMinutes ?? duration_minutes);
@@ -386,11 +392,13 @@ exports.updateViva = async (req, res) => {
             });
         }
 
-        const cleanTopics = normalizeTopics(topics);
-        if (!Array.isArray(cleanTopics) || cleanTopics.length === 0) {
+        let cleanTopics;
+        try {
+            cleanTopics = normalizeTopics(topics);
+        } catch (topicErr) {
             return res.status(400).json({
                 success: false,
-                message: "At least one topic is required"
+                message: topicErr.message || "At least one topic is required"
             });
         }
 
@@ -411,8 +419,7 @@ exports.updateViva = async (req, res) => {
             });
         }
 
-        const allowedStatuses = ["Draft", "Active", "Inactive", "Closed"];
-        if (!allowedStatuses.includes(finalStatus)) {
+        if (!["Draft", "Active", "Inactive", "Closed"].includes(finalStatus)) {
             return res.status(400).json({
                 success: false,
                 message: "Invalid viva status"
@@ -451,24 +458,21 @@ exports.updateViva = async (req, res) => {
             });
         }
 
-        // Note: Agar aapke `admin_vivas` table me `ai_prompt` ya `status` column nahi hai,
-        // to un 2 lines ko query se hata sakte hain.
         const updated = await client.query(
             `UPDATE admin_vivas
              SET title = $1,
                  class_name = $2,
                  subject = $3,
                  description = $4,
-                 ai_prompt = COALESCE($5, ai_prompt),
-                 start_date = $6,
-                 end_date = $7,
-                 total_questions = $8,
-                 duration_minutes = $9,
-                 difficulty = $10,
-                 attempt_limit = $11,
-                 status = $12,
+                 start_date = $5,
+                 end_date = $6,
+                 total_questions = $7,
+                 duration_minutes = $8,
+                 difficulty = $9,
+                 attempt_limit = $10,
+                 status = $11,
                  updated_at = NOW()
-             WHERE id = $13
+             WHERE id = $12
              RETURNING *`,
             [
                 title.trim(),
@@ -477,7 +481,6 @@ exports.updateViva = async (req, res) => {
                 typeof description === "string" && description.trim()
                     ? description.trim()
                     : null,
-                finalAiPrompt,
                 finalStartDate,
                 finalEndDate,
                 finalTotalQuestions,
@@ -530,6 +533,7 @@ exports.updateViva = async (req, res) => {
         if (client) client.release();
     }
 };
+
 // ======================================================
 // 5. ACTIVATE / DEACTIVATE VIVA
 // ======================================================
@@ -566,7 +570,6 @@ exports.toggleVivaStatus = async (req, res) => {
             message: `Viva ${status.toLowerCase()} successfully`,
             viva: result.rows[0]
         });
-
     } catch (error) {
         console.error("Toggle Viva:", error);
 
@@ -576,7 +579,6 @@ exports.toggleVivaStatus = async (req, res) => {
         });
     }
 };
-
 
 // ======================================================
 // 6. DELETE VIVA
@@ -607,7 +609,6 @@ exports.deleteViva = async (req, res) => {
             success: true,
             message: "Viva deleted successfully"
         });
-
     } catch (error) {
         console.error("Delete Viva:", error);
 
@@ -617,7 +618,6 @@ exports.deleteViva = async (req, res) => {
         });
     }
 };
-
 
 // ======================================================
 // 7. GET STUDENT-WISE RESULTS
@@ -641,7 +641,6 @@ exports.getVivaResults = async (req, res) => {
             success: true,
             results: result.rows
         });
-
     } catch (error) {
         console.error("Viva Results:", error);
 
@@ -651,4 +650,3 @@ exports.getVivaResults = async (req, res) => {
         });
     }
 };
-//

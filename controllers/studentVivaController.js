@@ -1,3 +1,4 @@
+
 const db = require("../db");
 
 // ======================================================
@@ -10,9 +11,8 @@ const GROQ_MODEL = (
 ).trim();
 
 const MAX_SCORE = 10;
-const MAX_ANSWER_LENGTH = 5000;
-const MAX_QUESTION_LENGTH = 1000;
 const MAX_QUESTIONS = 50;
+const MAX_ANSWER_LENGTH = 5000;
 
 // ======================================================
 // COMMON HELPERS
@@ -26,11 +26,29 @@ const getStudentId = (req) => {
         req.query?.studentId ||
         req.query?.student_id;
 
-    if (!id || !Number.isInteger(Number(id)) || Number(id) <= 0) {
-        return null;
+    const studentId = Number(id);
+
+    return Number.isInteger(studentId) && studentId > 0
+        ? studentId
+        : null;
+};
+
+const sendError = (res, error, message) => {
+    console.error(message, error.message);
+
+    const status = Number(error.status);
+
+    if ([429, 500, 502, 503, 504].includes(status)) {
+        return res.status(503).json({
+            success: false,
+            message: "AI service is temporarily unavailable. Please try again."
+        });
     }
 
-    return Number(id);
+    return res.status(500).json({
+        success: false,
+        message
+    });
 };
 
 const getStudentClass = async (studentId) => {
@@ -42,81 +60,26 @@ const getStudentClass = async (studentId) => {
     return result.rows[0]?.class || null;
 };
 
-const rollback = async (client) => {
-    if (!client) return;
+// ======================================================
+// GROQ AI SERVICE
+// ======================================================
+
+const callGroq = async (messages, maxTokens = 600) => {
+    if (!GROQ_API_KEY) {
+        throw new Error("GROQ_API_KEY is missing");
+    }
+
+    const controller = new AbortController();
+
+    const timeout = setTimeout(
+        () => controller.abort(),
+        30000
+    );
 
     try {
-        await client.query("ROLLBACK");
-    } catch (error) {
-        console.error("Rollback error:", error.message);
-    }
-};
-
-const isRetryableAIError = (error) => {
-    const status = Number(error?.status || error?.code);
-    return [429, 500, 502, 503, 504].includes(status);
-};
-
-const handleControllerError = (res, error, message) => {
-    console.error(message, {
-        message: error?.message,
-        status: error?.status,
-        code: error?.code
-    });
-
-    if (isRetryableAIError(error)) {
-        return res.status(503).json({
-            success: false,
-            message: "AI service is temporarily busy. Please try again.",
-            code: "AI_SERVICE_UNAVAILABLE"
-        });
-    }
-
-    return res.status(500).json({
-        success: false,
-        message,
-        error: error?.message
-    });
-};
-
-// ======================================================
-// GROQ GENERATION & PARSING
-// ======================================================
-
-const extractGroqText = (data) => {
-    const msg = data?.choices?.[0]?.message;
-    if (!msg) return "";
-
-    if (typeof msg.content === "string" && msg.content.trim()) {
-        return msg.content.trim();
-    }
-
-    if (Array.isArray(msg.content)) {
-        const joined = msg.content
-            .map((part) => (typeof part === "string" ? part : part?.text || ""))
-            .join(" ")
-            .trim();
-        if (joined) return joined;
-    }
-
-    if (typeof data?.choices?.[0]?.text === "string" && data.choices[0].text.trim()) {
-        return data.choices[0].text.trim();
-    }
-
-    return "";
-};
-
-const generateContent = async (messages, maxTokens = 800) => {
-    if (!GROQ_API_KEY) {
-        throw new Error("GROQ_API_KEY is not configured on backend");
-    }
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 15000);
-
-        try {
-            const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        const response = await fetch(
+            "https://api.groq.com/openai/v1/chat/completions",
+            {
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
@@ -125,98 +88,59 @@ const generateContent = async (messages, maxTokens = 800) => {
                 body: JSON.stringify({
                     model: GROQ_MODEL,
                     messages,
-                    temperature: 0.5,
+                    temperature: 0.7,
                     max_tokens: maxTokens
                 }),
                 signal: controller.signal
-            });
-
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) {
-                const err = new Error(data?.error?.message || `Groq HTTP ${res.status}`);
-                err.status = res.status;
-                throw err;
             }
+        );
 
-            const text = extractGroqText(data);
-            if (text) {
-                return text;
-            }
-        } finally {
-            clearTimeout(timer);
+        const data = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+            const error = new Error(
+                data?.error?.message || "Groq API failed"
+            );
+
+            error.status = response.status;
+            throw error;
         }
-    }
 
-    throw new Error("Groq returned an empty response");
+        const content = data?.choices?.[0]?.message?.content;
+
+        if (typeof content !== "string" || !content.trim()) {
+            throw new Error("Empty Groq response");
+        }
+
+        return content.trim();
+
+    } finally {
+        clearTimeout(timeout);
+    }
 };
 
-const extractJSON = (text) => {
-    if (typeof text !== "string" || !text.trim()) {
-        throw new Error("Empty AI response");
-    }
+// ======================================================
+// JSON PARSER
+// ======================================================
 
-    const cleaned = text
+const parseAIResponse = (content) => {
+    const cleaned = content
         .replace(/```json/gi, "")
         .replace(/```/g, "")
         .trim();
 
-    const startObj = cleaned.indexOf("{");
-    const endObj = cleaned.lastIndexOf("}");
-    const startArr = cleaned.indexOf("[");
-    const endArr = cleaned.lastIndexOf("]");
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
 
-    let rawSlice = "";
-    if (startArr !== -1 && endArr > startArr && (startObj === -1 || startArr < startObj)) {
-        rawSlice = cleaned.slice(startArr, endArr + 1);
-    } else if (startObj !== -1 && endObj > startObj) {
-        rawSlice = cleaned.slice(startObj, endObj + 1);
-    } else {
+    if (start === -1 || end <= start) {
         throw new Error("Invalid AI JSON response");
     }
 
-    try {
-        return JSON.parse(rawSlice);
-    } catch {
-        throw new Error("AI returned malformed JSON");
-    }
+    return JSON.parse(cleaned.slice(start, end + 1));
 };
 
 // ======================================================
-// VALIDATE GENERATED QUESTION
-// ======================================================
-
-const validateQuestion = (data, topics) => {
-    if (
-        typeof data?.topic !== "string" ||
-        typeof data?.question !== "string"
-    ) {
-        throw new Error("AI returned invalid question structure");
-    }
-
-    const matchedTopic = topics.find(
-        (topic) =>
-            topic.trim().toLowerCase() ===
-            data.topic.trim().toLowerCase()
-    );
-
-    const question = data.question.trim();
-
-    if (!matchedTopic) {
-        throw new Error("AI generated a topic outside admin configuration");
-    }
-
-    if (!question || question.length > MAX_QUESTION_LENGTH) {
-        throw new Error("Invalid generated question");
-    }
-
-    return {
-        topic: matchedTopic,
-        question
-    };
-};
-
-// ======================================================
-// GET ADMIN CONFIGURED TOPICS
+// GET ADMIN TOPICS
 // ======================================================
 
 const getVivaTopics = async (vivaId) => {
@@ -229,70 +153,65 @@ const getVivaTopics = async (vivaId) => {
     );
 
     const topics = result.rows
-        .map((row) => row.topic_name?.trim())
+        .map(row => row.topic_name?.trim())
         .filter(Boolean);
 
     if (!topics.length) {
-        throw new Error("No topics configured for this viva");
+        throw new Error("No topics assigned to this viva");
     }
 
     return topics;
 };
 
 // ======================================================
-// GENERATE FIRST QUESTION
+// GENERATE AI QUESTION
 // ======================================================
 
-const generateFirstQuestion = async (viva, topics) => {
-    const messages = [
-        {
-            role: "system",
-            content:
-                "You are an experienced school teacher conducting a real conversational oral viva. Return ONLY valid JSON."
-        },
-        {
-            role: "user",
-            content: `
-CLASS: ${viva.class_name}
-SUBJECT: ${viva.subject}
-DIFFICULTY: ${viva.difficulty}
+const generateQuestion = async (viva, topics, history = []) => {
 
-ADMIN CONFIGURED TOPICS:
-${JSON.stringify(topics)}
+    // Select a topic randomly, preferring less-covered topics.
+    const topicCounts = {};
 
-Generate ONLY ONE first viva question using one of the configured topics.
-Return ONLY valid JSON:
-{
-    "topic": "Exact configured topic",
-    "question": "Your generated question"
-}
-`.trim()
+    topics.forEach(topic => {
+        topicCounts[topic] = 0;
+    });
+
+    history.forEach(item => {
+        if (topicCounts[item.topic_name] !== undefined) {
+            topicCounts[item.topic_name]++;
         }
+    });
+
+    const minCount = Math.min(...Object.values(topicCounts));
+
+    const availableTopics = topics.filter(
+        topic => topicCounts[topic] === minCount
+    );
+
+    const selectedTopic = availableTopics[
+        Math.floor(Math.random() * availableTopics.length)
     ];
 
-    const raw = await generateContent(messages, 450);
-    return validateQuestion(extractJSON(raw), topics);
-};
-
-// ======================================================
-// GENERATE NEXT CONVERSATIONAL QUESTION
-// ======================================================
-
-const generateNextQuestion = async (
-    viva,
-    topics,
-    history,
-    previousQuestion,
-    previousTopic
-) => {
-    const usedQuestions = history.map((item) => item.question);
-    const answeredTopics = history.map((item) => item.topic_name);
+    const previousQuestions = history.map(
+        item => item.question
+    );
 
     const messages = [
         {
             role: "system",
-            content:
-                "You are an intelligent school teacher conducting a real-time conversational oral viva. Return ONLY valid JSON."
+            content: `
+You are an experienced school teacher conducting an oral viva.
+
+Generate exactly ONE educational viva question.
+
+Rules:
+1. Ask only about the provided topic.
+2. Match the student's class and difficulty.
+3. Never repeat previous questions.
+4. Ask clear and natural questions.
+5. Do not provide the answer.
+6. Return only valid JSON.
+`
         },
         {
             role: "user",
@@ -301,48 +220,89 @@ Class: ${viva.class_name}
 Subject: ${viva.subject}
 Difficulty: ${viva.difficulty}
 
-ADMIN CONFIGURED TOPICS:
-${JSON.stringify(topics)}
+Assigned Topic: ${selectedTopic}
 
-PREVIOUS QUESTION:
-${previousQuestion}
+Previously asked questions:
+${JSON.stringify(previousQuestions)}
 
-PREVIOUS TOPIC:
-${previousTopic}
+Student answer history:
+${JSON.stringify(history.map(item => ({
+                question: item.question,
+                answer: item.student_answer,
+                score: item.score
+            })))}
 
-STUDENT'S COMPLETE PREVIOUS ANSWERS AND EVALUATIONS:
-${JSON.stringify(history)}
+Generate one fresh question from the assigned topic.
 
-ALREADY ASKED QUESTIONS:
-${JSON.stringify(usedQuestions)}
-
-TOPICS ALREADY COVERED:
-${JSON.stringify(answeredTopics)}
-
-Generate EXACTLY ONE next question based on the student's previous response and configured topics.
-Return ONLY valid JSON:
+Return:
 {
-    "topic": "Exact configured topic",
-    "question": "New conversational viva question"
+    "topic": "${selectedTopic}",
+    "question": "Generated question"
 }
-`.trim()
+`
         }
     ];
 
-    const raw = await generateContent(messages, 500);
-    return validateQuestion(extractJSON(raw), topics);
+    const content = await callGroq(messages, 500);
+    const result = parseAIResponse(content);
+
+    const matchedTopic = topics.find(
+        topic =>
+            topic.toLowerCase() ===
+            String(result.topic || "").trim().toLowerCase()
+    );
+
+    if (!matchedTopic) {
+        throw new Error("AI generated an unassigned topic");
+    }
+
+    const question = String(result.question || "").trim();
+
+    if (!question || question.length > 1000) {
+        throw new Error("Invalid AI generated question");
+    }
+
+    const repeated = previousQuestions.some(
+        previous =>
+            previous.trim().toLowerCase() === question.toLowerCase()
+    );
+
+    if (repeated) {
+        throw new Error("AI generated a repeated question");
+    }
+
+    return {
+        topic: matchedTopic,
+        question
+    };
 };
 
 // ======================================================
-// EVALUATE SINGLE ANSWER
+// EVALUATE STUDENT ANSWER
 // ======================================================
 
 const evaluateAnswer = async (question, answer, viva) => {
+
     const messages = [
         {
             role: "system",
-            content:
-                "You are an experienced school teacher evaluating a student's viva answer out of 10. Return ONLY valid JSON."
+            content: `
+You are an experienced and fair school viva examiner.
+
+Evaluate the student's answer out of 10.
+
+Rules:
+1. Give marks according to factual correctness.
+2. Give partial marks for partially correct answers.
+3. Accept short but accurate answers.
+4. Do not require unnecessarily lengthy answers.
+5. Give zero for completely unrelated answers.
+6. Empty answers receive zero marks.
+7. Never give marks merely for attempting an answer.
+8. Feedback should be short and constructive.
+
+Return ONLY valid JSON.
+`
         },
         {
             role: "user",
@@ -351,149 +311,42 @@ Class: ${viva.class_name}
 Subject: ${viva.subject}
 Difficulty: ${viva.difficulty}
 
-QUESTION:
+Question:
 ${question}
 
-STUDENT ANSWER:
-${answer}
+Student Answer:
+${answer || "[No answer provided]"}
 
-Score between 0 and 10. Give partial marks for partially correct answers, 0 for unrelated answers, and fair marks for short accurate answers.
-Return ONLY valid JSON:
+Return:
 {
-    "score": 0,
-    "feedback": "Constructive feedback",
-    "isCorrect": false
+    "score": 7,
+    "feedback": "Your answer is mostly correct.",
+    "isCorrect": true
 }
-`.trim()
+`
         }
     ];
 
-    const raw = await generateContent(messages, 450);
-    const data = extractJSON(raw);
-    const score = Number(data.score);
+    const content = await callGroq(messages, 400);
+    const result = parseAIResponse(content);
+
+    const score = Number(result.score);
 
     if (
         !Number.isFinite(score) ||
         score < 0 ||
         score > MAX_SCORE ||
-        typeof data.feedback !== "string" ||
-        !data.feedback.trim() ||
-        typeof data.isCorrect !== "boolean"
+        typeof result.feedback !== "string" ||
+        typeof result.isCorrect !== "boolean"
     ) {
         throw new Error("Invalid AI evaluation");
     }
 
     return {
         score: Math.round(score * 100) / 100,
-        feedback: data.feedback.trim(),
-        isCorrect: data.isCorrect
+        feedback: result.feedback.trim(),
+        isCorrect: result.isCorrect
     };
-};
-
-// ======================================================
-// EVALUATE ALL Q&A IN ONE BATCH
-// ======================================================
-
-const evaluateBatchAnswers = async (qaItems, viva, configuredTopics = []) => {
-    const messages = [
-        {
-            role: "system",
-            content:
-                "You are an experienced school teacher grading a student's complete viva. Each item is scored from 0 to 10. Return ONLY valid JSON."
-        },
-        {
-            role: "user",
-            content: `
-Class: ${viva.class_name || "10th"}
-Subject: ${viva.subject || "General"}
-Difficulty: ${viva.difficulty || "Medium"}
-Configured Topics: ${JSON.stringify(configuredTopics)}
-
-Evaluate every question-answer pair below:
-${JSON.stringify(qaItems)}
-
-Rules:
-1. Return an array of length ${qaItems.length}, one object per item in exact order.
-2. "score" must be a number between 0 and 10 (partial marks allowed; 0 for unrelated/empty).
-3. "feedback" must be short, clear, and constructive.
-4. "isCorrect" must be boolean (true if substantially correct).
-
-Return ONLY valid JSON in this exact format:
-{
-    "evaluations": [
-        {
-            "question_number": 1,
-            "score": 7,
-            "feedback": "Good explanation.",
-            "isCorrect": true
-        }
-    ]
-}
-`.trim()
-        }
-    ];
-
-    const raw = await generateContent(messages, Math.max(600, qaItems.length * 180));
-    const parsed = extractJSON(raw);
-    const list = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed?.evaluations)
-        ? parsed.evaluations
-        : null;
-
-    if (!list || list.length !== qaItems.length) {
-        throw new Error("Batch evaluation count mismatch");
-    }
-
-    return list.map((item, idx) => {
-        const rawScore = Number(item?.score);
-        const safeScore = Number.isFinite(rawScore)
-            ? Math.max(0, Math.min(MAX_SCORE, Math.round(rawScore * 100) / 100))
-            : 0;
-
-        return {
-            question_number: qaItems[idx].question_number,
-            score: safeScore,
-            feedback:
-                typeof item?.feedback === "string" && item.feedback.trim()
-                    ? item.feedback.trim()
-                    : "Answer recorded.",
-            isCorrect:
-                typeof item?.isCorrect === "boolean"
-                    ? item.isCorrect
-                    : safeScore >= 6
-        };
-    });
-};
-
-// ======================================================
-// NORMALIZE SUBMITTED Q&A PAYLOAD
-// ======================================================
-
-const normalizeSubmittedQa = (body = {}, defaultTopic = "General") => {
-    if (Array.isArray(body.qa) && body.qa.length > 0) {
-        return body.qa.map((item, index) => ({
-            question_number: Number(item?.question_number) || index + 1,
-            topic_name: String(item?.topic || item?.topic_name || defaultTopic).trim() || defaultTopic,
-            question: String(item?.question || "").trim(),
-            answer: String(item?.answer ?? item?.student_answer ?? "").trim()
-        }));
-    }
-
-    const questions = Array.isArray(body.questions) ? body.questions : [];
-    const answers = Array.isArray(body.answers) ? body.answers : [];
-    const len = Math.max(questions.length, answers.length);
-
-    const pairs = [];
-    for (let i = 0; i < len; i++) {
-        pairs.push({
-            question_number: i + 1,
-            topic_name: defaultTopic,
-            question: String(questions[i] ?? "").trim(),
-            answer: String(answers[i] ?? "").trim()
-        });
-    }
-    return pairs;
 };
 
 // ======================================================
@@ -507,7 +360,7 @@ exports.getAvailableVivas = async (req, res) => {
         if (!studentId) {
             return res.status(400).json({
                 success: false,
-                message: "Valid studentId is required"
+                message: "Valid student ID required"
             });
         }
 
@@ -536,13 +389,12 @@ exports.getAvailableVivas = async (req, res) => {
              FROM admin_vivas v
              LEFT JOIN admin_viva_topics t
                 ON t.viva_id = v.id
-             WHERE LOWER(TRIM(v.class_name)) =
-                   LOWER(TRIM($1))
+             WHERE LOWER(TRIM(v.class_name)) = LOWER(TRIM($1))
                AND LOWER(TRIM(v.status)) = 'active'
                AND v.end_date >= CURRENT_DATE
              GROUP BY v.id
              ORDER BY v.start_date ASC`,
-            [String(className)]
+            [className]
         );
 
         return res.json({
@@ -552,10 +404,9 @@ exports.getAvailableVivas = async (req, res) => {
             total: result.rows.length,
             vivas: result.rows
         });
+
     } catch (error) {
-        return handleControllerError(
-            res, error, "Unable to fetch available vivas"
-        );
+        return sendError(res, error, "Unable to fetch available vivas");
     }
 };
 
@@ -570,7 +421,11 @@ exports.startViva = async (req, res) => {
         const studentId = getStudentId(req);
         const vivaId = Number(req.params.id);
 
-        if (!studentId || !Number.isInteger(vivaId) || vivaId <= 0) {
+        if (
+            !studentId ||
+            !Number.isInteger(vivaId) ||
+            vivaId <= 0
+        ) {
             return res.status(400).json({
                 success: false,
                 message: "Invalid student or viva ID"
@@ -578,6 +433,7 @@ exports.startViva = async (req, res) => {
         }
 
         const className = await getStudentClass(studentId);
+
         if (!className) {
             return res.status(404).json({
                 success: false,
@@ -585,6 +441,7 @@ exports.startViva = async (req, res) => {
             });
         }
 
+        // Resume an existing attempt.
         const existing = await db.query(
             `SELECT *
              FROM student_viva_attempts
@@ -598,6 +455,7 @@ exports.startViva = async (req, res) => {
 
         if (existing.rows.length) {
             const attempt = existing.rows[0];
+
             return res.json({
                 success: true,
                 message: "Existing viva resumed",
@@ -623,26 +481,33 @@ exports.startViva = async (req, res) => {
         if (!vivaResult.rows.length) {
             return res.status(404).json({
                 success: false,
-                message: "Viva is unavailable or expired"
+                message: "Viva unavailable or expired"
             });
         }
 
         const viva = vivaResult.rows[0];
-        const quantity = Number(viva.total_questions);
+        const totalQuestions = Number(viva.total_questions);
 
-        if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_QUESTIONS) {
+        if (
+            !Number.isInteger(totalQuestions) ||
+            totalQuestions < 1 ||
+            totalQuestions > MAX_QUESTIONS
+        ) {
             return res.status(400).json({
                 success: false,
-                message: "Invalid viva question quantity"
+                message: "Invalid question configuration"
             });
         }
 
         const topics = await getVivaTopics(vivaId);
-        const firstQuestion = await generateFirstQuestion(viva, topics);
+
+        // Generate first question.
+        const firstQuestion = await generateQuestion(viva, topics);
 
         client = await db.connect();
         await client.query("BEGIN");
 
+        // Lock viva to protect attempt limit.
         const lockedViva = await client.query(
             `SELECT *
              FROM admin_vivas
@@ -656,44 +521,48 @@ exports.startViva = async (req, res) => {
 
         if (!lockedViva.rows.length) {
             await client.query("ROLLBACK");
+
             return res.status(404).json({
                 success: false,
-                message: "Viva is unavailable or expired"
+                message: "Viva is no longer available"
             });
         }
 
-        const countResult = await client.query(
-            `SELECT COUNT(*)::INTEGER AS attempts
+        const count = await client.query(
+            `SELECT COUNT(*)::INTEGER AS total
              FROM student_viva_attempts
-             WHERE viva_id = $1
-               AND student_id = $2`,
+             WHERE viva_id = $1 AND student_id = $2`,
             [vivaId, studentId]
         );
 
-        if (Number(countResult.rows[0].attempts) >= Number(lockedViva.rows[0].attempt_limit)) {
+        if (
+            Number(count.rows[0].total) >=
+            Number(lockedViva.rows[0].attempt_limit)
+        ) {
             await client.query("ROLLBACK");
+
             return res.status(403).json({
                 success: false,
                 message: "Viva attempt limit reached"
             });
         }
 
-        const attemptResult = await client.query(
+        const inserted = await client.query(
             `INSERT INTO student_viva_attempts
-            (
+             (
                 viva_id,
                 student_id,
                 total_questions,
                 current_question,
                 current_topic,
                 current_question_number
-            )
-            VALUES ($1, $2, $3, $4, $5, 1)
-            RETURNING *`,
+             )
+             VALUES ($1, $2, $3, $4, $5, 1)
+             RETURNING *`,
             [
                 vivaId,
                 studentId,
-                quantity,
+                totalQuestions,
                 firstQuestion.question,
                 firstQuestion.topic
             ]
@@ -701,33 +570,32 @@ exports.startViva = async (req, res) => {
 
         await client.query("COMMIT");
 
+        const attempt = inserted.rows[0];
+
         return res.status(201).json({
             success: true,
             message: "AI Viva started successfully",
-            attemptId: attemptResult.rows[0].id,
+            attemptId: attempt.id,
             question: firstQuestion.question,
             topic: firstQuestion.topic,
             questionNumber: 1,
-            totalQuestions: quantity
+            totalQuestions
         });
+
     } catch (error) {
         if (client) {
-            await rollback(client);
+            await client.query("ROLLBACK").catch(() => {});
         }
-        return handleControllerError(
-            res, error, "Unable to start viva"
-        );
+
+        return sendError(res, error, "Unable to start viva");
+
     } finally {
         if (client) client.release();
     }
 };
 
 // ======================================================
-// 3. SUBMIT SINGLE ANSWER AND EVALUATE
-// ======================================================
-
-// ======================================================
-// 3. SUBMIT SINGLE ANSWER AND EVALUATE USING GROQ
+// 3. SUBMIT ANSWER AND EVALUATE
 // ======================================================
 
 exports.submitVivaAnswer = async (req, res) => {
@@ -738,7 +606,11 @@ exports.submitVivaAnswer = async (req, res) => {
         const attemptId = Number(req.params.attemptId);
         const answer = req.body?.answer;
 
-        if (!studentId || !Number.isInteger(attemptId) || attemptId <= 0) {
+        if (
+            !studentId ||
+            !Number.isInteger(attemptId) ||
+            attemptId <= 0
+        ) {
             return res.status(400).json({
                 success: false,
                 message: "Invalid student or attempt ID"
@@ -747,16 +619,16 @@ exports.submitVivaAnswer = async (req, res) => {
 
         if (
             typeof answer !== "string" ||
-            !answer.trim() ||
-            answer.trim().length > MAX_ANSWER_LENGTH
+            answer.length > MAX_ANSWER_LENGTH
         ) {
             return res.status(400).json({
                 success: false,
-                message: "Valid answer is required"
+                message: "Invalid answer"
             });
         }
 
-        const attemptResult = await db.query(
+        // Fetch current attempt and question.
+        const result = await db.query(
             `SELECT
                 a.*,
                 v.subject,
@@ -772,27 +644,27 @@ exports.submitVivaAnswer = async (req, res) => {
             [attemptId, studentId]
         );
 
-        if (!attemptResult.rows.length) {
+        if (!result.rows.length) {
             return res.status(404).json({
                 success: false,
                 message: "Active viva attempt not found"
             });
         }
 
-        const attempt = attemptResult.rows[0];
+        const attempt = result.rows[0];
 
         if (!attempt.current_question) {
             return res.status(400).json({
                 success: false,
-                message: "No pending question available"
+                message: "No pending question"
             });
         }
 
         const question = attempt.current_question;
         const questionNumber = Number(attempt.current_question_number);
 
-        // Evaluate using Groq
-        const evaluation = await evaluateAnswerWithGroq(
+        // Evaluate using Groq.
+        const evaluation = await evaluateAnswer(
             question,
             answer.trim(),
             attempt
@@ -801,7 +673,7 @@ exports.submitVivaAnswer = async (req, res) => {
         client = await db.connect();
         await client.query("BEGIN");
 
-        // Lock current attempt and prevent duplicate submission
+        // Lock attempt and prevent duplicate submissions.
         const locked = await client.query(
             `SELECT *
              FROM student_viva_attempts
@@ -823,10 +695,9 @@ exports.submitVivaAnswer = async (req, res) => {
             });
         }
 
-        // Save evaluated answer
         const saved = await client.query(
             `INSERT INTO student_viva_answers
-            (
+             (
                 attempt_id,
                 question_number,
                 topic_name,
@@ -836,9 +707,9 @@ exports.submitVivaAnswer = async (req, res) => {
                 max_score,
                 feedback,
                 is_correct
-            )
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-            RETURNING *`,
+             )
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+             RETURNING *`,
             [
                 attemptId,
                 questionNumber,
@@ -852,16 +723,14 @@ exports.submitVivaAnswer = async (req, res) => {
             ]
         );
 
-        // Update attempt progress
         await client.query(
             `UPDATE student_viva_attempts
              SET attempted_questions = attempted_questions + 1,
-                 total_score = total_score + $1,
+                 total_score = COALESCE(total_score, 0) + $1,
                  current_question = NULL,
                  current_topic = NULL,
                  current_question_number = NULL
-             WHERE id = $2
-               AND student_id = $3`,
+             WHERE id = $2 AND student_id = $3`,
             [evaluation.score, attemptId, studentId]
         );
 
@@ -879,23 +748,18 @@ exports.submitVivaAnswer = async (req, res) => {
 
     } catch (error) {
         if (client) {
-            await rollback(client);
+            await client.query("ROLLBACK").catch(() => {});
         }
 
-        return handleControllerError(
-            res,
-            error,
-            "Unable to evaluate answer"
-        );
+        return sendError(res, error, "Unable to evaluate answer");
 
     } finally {
         if (client) client.release();
     }
 };
 
-
 // ======================================================
-// 4. GET NEXT QUESTION USING GROQ
+// 4. GET NEXT QUESTION
 // ======================================================
 
 exports.getNextQuestion = async (req, res) => {
@@ -905,7 +769,11 @@ exports.getNextQuestion = async (req, res) => {
         const studentId = getStudentId(req);
         const attemptId = Number(req.params.attemptId);
 
-        if (!studentId || !Number.isInteger(attemptId) || attemptId <= 0) {
+        if (
+            !studentId ||
+            !Number.isInteger(attemptId) ||
+            attemptId <= 0
+        ) {
             return res.status(400).json({
                 success: false,
                 message: "Invalid student or attempt ID"
@@ -937,11 +805,12 @@ exports.getNextQuestion = async (req, res) => {
 
         const attempt = result.rows[0];
 
+        // Return existing question if already generated.
         if (attempt.current_question) {
             return res.json({
                 success: true,
-                completed: false,
                 resumed: true,
+                completed: false,
                 question: attempt.current_question,
                 topic: attempt.current_topic,
                 questionNumber: attempt.current_question_number,
@@ -960,8 +829,7 @@ exports.getNextQuestion = async (req, res) => {
             });
         }
 
-        const topics = await getVivaTopics(attempt.viva_id);
-
+        // Get complete answer history.
         const historyResult = await db.query(
             `SELECT
                 question_number,
@@ -977,22 +845,18 @@ exports.getNextQuestion = async (req, res) => {
             [attemptId]
         );
 
-        const history = historyResult.rows;
+        const topics = await getVivaTopics(attempt.viva_id);
 
-        if (!history.length) {
-            throw new Error("Previous answer history not found");
-        }
-
-        // Generate next question using Groq
-        const nextQuestion = await generateNextQuestionWithGroq(
+        const nextQuestion = await generateQuestion(
             attempt,
             topics,
-            history
+            historyResult.rows
         );
 
         client = await db.connect();
         await client.query("BEGIN");
 
+        // Save only if the question slot is still empty.
         const saved = await client.query(
             `UPDATE student_viva_attempts
              SET current_question = $1,
@@ -1018,8 +882,7 @@ exports.getNextQuestion = async (req, res) => {
             const latest = await client.query(
                 `SELECT *
                  FROM student_viva_attempts
-                 WHERE id = $1
-                   AND student_id = $2`,
+                 WHERE id = $1 AND student_id = $2`,
                 [attemptId, studentId]
             );
 
@@ -1036,8 +899,8 @@ exports.getNextQuestion = async (req, res) => {
 
             return res.json({
                 success: true,
-                completed: false,
                 resumed: true,
+                completed: false,
                 question: current.current_question,
                 topic: current.current_topic,
                 questionNumber: current.current_question_number,
@@ -1049,8 +912,8 @@ exports.getNextQuestion = async (req, res) => {
 
         return res.json({
             success: true,
-            completed: false,
             resumed: false,
+            completed: false,
             message: "New AI question generated",
             question: nextQuestion.question,
             topic: nextQuestion.topic,
@@ -1060,24 +923,18 @@ exports.getNextQuestion = async (req, res) => {
 
     } catch (error) {
         if (client) {
-            await rollback(client);
+            await client.query("ROLLBACK").catch(() => {});
         }
 
-        return handleControllerError(
-            res,
-            error,
-            "Unable to generate next question"
-        );
+        return sendError(res, error, "Unable to generate next question");
 
     } finally {
         if (client) client.release();
     }
 };
 
-
 // ======================================================
 // 5. COMPLETE VIVA
-// POST /api/student/viva/attempt/:attemptId/submit
 // ======================================================
 
 exports.completeViva = async (req, res) => {
@@ -1087,7 +944,11 @@ exports.completeViva = async (req, res) => {
         const studentId = getStudentId(req);
         const attemptId = Number(req.params.attemptId);
 
-        if (!studentId || !Number.isInteger(attemptId) || attemptId <= 0) {
+        if (
+            !studentId ||
+            !Number.isInteger(attemptId) ||
+            attemptId <= 0
+        ) {
             return res.status(400).json({
                 success: false,
                 message: "Invalid student or attempt ID"
@@ -1100,8 +961,7 @@ exports.completeViva = async (req, res) => {
         const attemptResult = await client.query(
             `SELECT *
              FROM student_viva_attempts
-             WHERE id = $1
-               AND student_id = $2
+             WHERE id = $1 AND student_id = $2
              FOR UPDATE`,
             [attemptId, studentId]
         );
@@ -1133,19 +993,11 @@ exports.completeViva = async (req, res) => {
 
             return res.status(400).json({
                 success: false,
-                message: "Viva attempt is not active"
+                message: "Viva is not active"
             });
         }
 
-        if (attempt.current_question) {
-            await client.query("ROLLBACK");
-
-            return res.status(400).json({
-                success: false,
-                message: "Pending question must be answered first"
-            });
-        }
-
+        // Any unanswered questions will remain unattempted.
         const answersResult = await client.query(
             `SELECT
                 COUNT(*)::INTEGER AS answered_questions,
@@ -1155,34 +1007,26 @@ exports.completeViva = async (req, res) => {
             [attemptId]
         );
 
-        const answeredQuestions =
-            Number(answersResult.rows[0].answered_questions);
+        const answeredQuestions = Number(
+            answersResult.rows[0].answered_questions
+        );
 
-        const totalQuestions =
-            Number(attempt.total_questions);
+        const totalQuestions = Number(attempt.total_questions);
 
-        const totalScore =
-            Number(answersResult.rows[0].total_score);
+        const totalScore = Number(
+            answersResult.rows[0].total_score
+        );
 
-        if (answeredQuestions !== totalQuestions) {
-            await client.query("ROLLBACK");
-
-            return res.status(400).json({
-                success: false,
-                message: "All viva questions must be answered before submission",
-                answeredQuestions,
-                totalQuestions
-            });
-        }
-
-        const updatedAttempt = await client.query(
+        const updated = await client.query(
             `UPDATE student_viva_attempts
              SET status = 'Completed',
                  attempted_questions = $1,
                  total_score = $2,
-                 completed_at = COALESCE(completed_at, NOW())
-             WHERE id = $3
-               AND student_id = $4
+                 current_question = NULL,
+                 current_topic = NULL,
+                 current_question_number = NULL,
+                 completed_at = NOW()
+             WHERE id = $3 AND student_id = $4
              RETURNING *`,
             [
                 answeredQuestions,
@@ -1194,33 +1038,35 @@ exports.completeViva = async (req, res) => {
 
         await client.query("COMMIT");
 
+        const maxScore = totalQuestions * MAX_SCORE;
+
         return res.json({
             success: true,
             message: "Viva submitted successfully",
             attemptId,
+            status: "Completed",
             answeredQuestions,
+            unansweredQuestions: totalQuestions - answeredQuestions,
             totalQuestions,
             totalScore,
-            maxScore: totalQuestions * MAX_SCORE,
-            attempt: updatedAttempt.rows[0]
+            maxScore,
+            percentage: maxScore > 0
+                ? Math.round((totalScore / maxScore) * 10000) / 100
+                : 0,
+            attempt: updated.rows[0]
         });
 
     } catch (error) {
         if (client) {
-            await rollback(client);
+            await client.query("ROLLBACK").catch(() => {});
         }
 
-        return handleControllerError(
-            res,
-            error,
-            "Unable to submit viva"
-        );
+        return sendError(res, error, "Unable to complete viva");
 
     } finally {
         if (client) client.release();
     }
 };
-
 
 // ======================================================
 // 6. STUDENT VIVA HISTORY
@@ -1233,7 +1079,7 @@ exports.getVivaHistory = async (req, res) => {
         if (!studentId) {
             return res.status(400).json({
                 success: false,
-                message: "Valid studentId is required"
+                message: "Valid student ID required"
             });
         }
 
@@ -1252,24 +1098,17 @@ exports.getVivaHistory = async (req, res) => {
 
         return res.json({
             success: true,
-            studentId,
             total: result.rows.length,
             history: result.rows
         });
 
     } catch (error) {
-        return handleControllerError(
-            res,
-            error,
-            "Unable to fetch viva history"
-        );
+        return sendError(res, error, "Unable to fetch viva history");
     }
 };
 
-
 // ======================================================
 // 7. GET VIVA REPORT
-// GET /api/student/viva/report/:attemptId
 // ======================================================
 
 exports.getVivaReport = async (req, res) => {
@@ -1277,14 +1116,18 @@ exports.getVivaReport = async (req, res) => {
         const studentId = getStudentId(req);
         const attemptId = Number(req.params.attemptId);
 
-        if (!studentId || !Number.isInteger(attemptId) || attemptId <= 0) {
+        if (
+            !studentId ||
+            !Number.isInteger(attemptId) ||
+            attemptId <= 0
+        ) {
             return res.status(400).json({
                 success: false,
-                message: "Valid studentId and attemptId are required"
+                message: "Invalid student or attempt ID"
             });
         }
 
-        const attemptRes = await db.query(
+        const attemptResult = await db.query(
             `SELECT
                 a.*,
                 v.title,
@@ -1292,57 +1135,56 @@ exports.getVivaReport = async (req, res) => {
                 v.class_name,
                 v.difficulty
              FROM student_viva_attempts a
-             LEFT JOIN admin_vivas v ON v.id = a.viva_id
-             WHERE a.id = $1
-               AND a.student_id = $2`,
+             JOIN admin_vivas v ON v.id = a.viva_id
+             WHERE a.id = $1 AND a.student_id = $2`,
             [attemptId, studentId]
         );
 
-        if (!attemptRes.rows.length) {
+        if (!attemptResult.rows.length) {
             return res.status(404).json({
                 success: false,
-                message: "Viva attempt report not found"
+                message: "Viva report not found"
             });
         }
 
-        const answersRes = await db.query(
+        const answersResult = await db.query(
             `SELECT *
              FROM student_viva_answers
              WHERE attempt_id = $1
-             ORDER BY question_number ASC, id ASC`,
+             ORDER BY question_number ASC`,
             [attemptId]
         );
 
-        const attempt = attemptRes.rows[0];
+        const attempt = attemptResult.rows[0];
+        const answers = answersResult.rows;
 
-        const totalQuestions =
-            Number(attempt.total_questions) ||
-            answersRes.rows.length ||
-            0;
+        const totalQuestions = Number(attempt.total_questions);
+        const totalScore = answers.reduce(
+            (sum, item) => sum + Number(item.score || 0),
+            0
+        );
 
-        const totalScore =
-            Number(attempt.total_score) || 0;
+        const maxScore = totalQuestions * MAX_SCORE;
 
-        const maxPossible = totalQuestions * MAX_SCORE;
-
-        const percentage = maxPossible > 0
-            ? Math.round((totalScore / maxPossible) * 10000) / 100
+        const percentage = maxScore > 0
+            ? Math.round((totalScore / maxScore) * 10000) / 100
             : 0;
 
         return res.json({
             success: true,
             report: {
                 ...attempt,
+                totalQuestions,
+                answeredQuestions: answers.length,
+                unansweredQuestions: totalQuestions - answers.length,
+                totalScore,
+                maxScore,
                 percentage
             },
-            answers: answersRes.rows
+            answers
         });
 
     } catch (error) {
-        return handleControllerError(
-            res,
-            error,
-            "Unable to fetch viva report"
-        );
+        return sendError(res, error, "Unable to fetch viva report");
     }
 };

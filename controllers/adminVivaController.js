@@ -323,6 +323,14 @@ exports.updateViva = async (req, res) => {
     let client;
 
     try {
+        const vivaId = Number(req.params.id);
+        if (!Number.isInteger(vivaId) || vivaId <= 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid viva ID"
+            });
+        }
+
         const {
             title,
             className,
@@ -330,6 +338,8 @@ exports.updateViva = async (req, res) => {
             subject,
             description,
             topics,
+            aiPrompt,
+            ai_prompt,
             startDate,
             start_date,
             endDate,
@@ -340,29 +350,26 @@ exports.updateViva = async (req, res) => {
             duration_minutes,
             difficulty,
             attemptLimit,
-            attempt_limit
+            attempt_limit,
+            status
         } = req.body;
 
-        const finalClassName = className || class_name;
-        const finalStartDate = startDate || start_date;
-        const finalEndDate = endDate || end_date;
+        const finalClassName = (className ?? class_name ?? "").trim();
+        const finalSubject = (subject ?? "").trim();
+        const finalStartDate = startDate ?? start_date;
+        const finalEndDate = endDate ?? end_date;
+        const finalAiPrompt = aiPrompt ?? ai_prompt ?? null;
+        const finalStatus = (status ?? "Draft").trim();
 
-        const finalTotalQuestions =
-            Number(totalQuestions ?? total_questions);
-
-        const finalDuration =
-            Number(durationMinutes ?? duration_minutes);
-
-        const finalAttemptLimit =
-            Number(attemptLimit ?? attempt_limit);
+        const finalTotalQuestions = Number(totalQuestions ?? total_questions);
+        const finalDuration = Number(durationMinutes ?? duration_minutes);
+        const finalAttemptLimit = Number(attemptLimit ?? attempt_limit);
 
         if (
             typeof title !== "string" ||
             !title.trim() ||
-            typeof finalClassName !== "string" ||
-            !finalClassName.trim() ||
-            typeof subject !== "string" ||
-            !subject.trim() ||
+            !finalClassName ||
+            !finalSubject ||
             !finalStartDate ||
             !finalEndDate
         ) {
@@ -372,10 +379,7 @@ exports.updateViva = async (req, res) => {
             });
         }
 
-        if (
-            finalClassName.length > 30 ||
-            subject.trim().length > 100
-        ) {
+        if (finalClassName.length > 30 || finalSubject.length > 100) {
             return res.status(400).json({
                 success: false,
                 message: "Class name or subject exceeds database column limit"
@@ -383,116 +387,149 @@ exports.updateViva = async (req, res) => {
         }
 
         const cleanTopics = normalizeTopics(topics);
+        if (!Array.isArray(cleanTopics) || cleanTopics.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: "At least one topic is required"
+            });
+        }
 
-        if (
-            new Date(finalEndDate) < new Date(finalStartDate)
-        ) {
+        const startObj = new Date(finalStartDate);
+        const endObj = new Date(finalEndDate);
+
+        if (Number.isNaN(startObj.getTime()) || Number.isNaN(endObj.getTime())) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid start or end date"
+            });
+        }
+
+        if (endObj < startObj) {
             return res.status(400).json({
                 success: false,
                 message: "End date cannot be before start date"
             });
         }
 
-        validateVivaSettings({
-            totalQuestions: finalTotalQuestions,
-            duration: finalDuration,
-            attemptLimit: finalAttemptLimit,
-            difficulty
-        });
+        const allowedStatuses = ["Draft", "Active", "Inactive", "Closed"];
+        if (!allowedStatuses.includes(finalStatus)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid viva status"
+            });
+        }
+
+        try {
+            validateVivaSettings({
+                totalQuestions: finalTotalQuestions,
+                duration: finalDuration,
+                attemptLimit: finalAttemptLimit,
+                difficulty
+            });
+        } catch (validationErr) {
+            return res.status(400).json({
+                success: false,
+                message: validationErr.message || "Invalid viva settings"
+            });
+        }
 
         client = await db.connect();
-
         await client.query("BEGIN");
 
         const existing = await client.query(
             `SELECT id FROM admin_vivas
              WHERE id = $1
              FOR UPDATE`,
-            [req.params.id]
+            [vivaId]
         );
 
         if (!existing.rows.length) {
             await client.query("ROLLBACK");
-
             return res.status(404).json({
                 success: false,
                 message: "Viva not found"
             });
         }
 
+        // Note: Agar aapke `admin_vivas` table me `ai_prompt` ya `status` column nahi hai,
+        // to un 2 lines ko query se hata sakte hain.
         const updated = await client.query(
             `UPDATE admin_vivas
              SET title = $1,
                  class_name = $2,
                  subject = $3,
                  description = $4,
-                 start_date = $5,
-                 end_date = $6,
-                 total_questions = $7,
-                 duration_minutes = $8,
-                 difficulty = $9,
-                 attempt_limit = $10,
+                 ai_prompt = COALESCE($5, ai_prompt),
+                 start_date = $6,
+                 end_date = $7,
+                 total_questions = $8,
+                 duration_minutes = $9,
+                 difficulty = $10,
+                 attempt_limit = $11,
+                 status = $12,
                  updated_at = NOW()
-             WHERE id = $11
+             WHERE id = $13
              RETURNING *`,
             [
                 title.trim(),
-                finalClassName.trim(),
-                subject.trim(),
-                description || null,
+                finalClassName,
+                finalSubject,
+                typeof description === "string" && description.trim()
+                    ? description.trim()
+                    : null,
+                finalAiPrompt,
                 finalStartDate,
                 finalEndDate,
                 finalTotalQuestions,
                 finalDuration,
                 difficulty,
                 finalAttemptLimit,
-                req.params.id
+                finalStatus,
+                vivaId
             ]
         );
 
         await client.query(
             `DELETE FROM admin_viva_topics
              WHERE viva_id = $1`,
-            [req.params.id]
+            [vivaId]
         );
 
         for (const topic of cleanTopics) {
             await client.query(
-                `INSERT INTO admin_viva_topics
-                (viva_id, topic_name)
-                VALUES ($1, $2)`,
-                [req.params.id, topic]
+                `INSERT INTO admin_viva_topics (viva_id, topic_name)
+                 VALUES ($1, $2)`,
+                [vivaId, topic]
             );
         }
 
         await client.query("COMMIT");
 
-        return res.json({
+        return res.status(200).json({
             success: true,
             message: "Viva updated successfully",
-            viva: updated.rows[0],
+            viva: {
+                ...updated.rows[0],
+                topics: cleanTopics
+            },
             topics: cleanTopics
         });
-
     } catch (error) {
         if (client) {
             await client.query("ROLLBACK").catch(() => {});
         }
 
-        console.error("Update Viva:", error);
+        console.error("Update Viva Error:", error);
 
         return res.status(500).json({
             success: false,
             message: "Unable to update viva",
             error: error.message
         });
-
     } finally {
         if (client) client.release();
     }
 };
-
-
 // ======================================================
 // 5. ACTIVATE / DEACTIVATE VIVA
 // ======================================================
@@ -614,3 +651,4 @@ exports.getVivaResults = async (req, res) => {
         });
     }
 };
+//

@@ -1,52 +1,53 @@
+
 const express = require("express");
 const router = express.Router();
 
 const studentViva = require("../controllers/studentVivaController");
 
-const bindHandler = (fn, exportName) => {
-    if (typeof fn !== "function") {
-        throw new Error(
-            `[studentVivaRoutes] '${exportName}' is ${typeof fn}. Check exports in studentVivaController.js`
-        );
-    }
-    return fn;
-};
+// ======================================================
+// STUDENT VIVA ROUTES
+// ======================================================
 
+// Get available vivas
 router.get(
     "/available",
-    bindHandler(studentViva.getAvailableVivas, "getAvailableVivas")
+    studentViva.getAvailableVivas
 );
 
+// Start viva
 router.post(
     "/:id/start",
-    bindHandler(studentViva.startViva, "startViva")
+    studentViva.startViva
 );
 
+// Submit answer and get AI evaluation
 router.post(
     "/attempt/:attemptId/answer",
-    bindHandler(studentViva.submitVivaAnswer, "submitVivaAnswer")
+    studentViva.submitVivaAnswer
 );
 
+// Generate next AI question
 router.get(
     "/attempt/:attemptId/next",
-    bindHandler(studentViva.getNextQuestion, "getNextQuestion")
+    studentViva.getNextQuestion
 );
 
+// Complete viva
 router.post(
     "/attempt/:attemptId/submit",
-    bindHandler(studentViva.completeViva, "completeViva")
+    studentViva.completeViva
 );
 
+// Student viva history
 router.get(
     "/history",
-    bindHandler(studentViva.getVivaHistory, "getVivaHistory")
+    studentViva.getVivaHistory
 );
 
+// Detailed viva report
 router.get(
     "/report/:attemptId",
-    bindHandler(studentViva.getVivaReport, "getVivaReport")
+    studentViva.getVivaReport
 );
-
-
 
 module.exports = router;

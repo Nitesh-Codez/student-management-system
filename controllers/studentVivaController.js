@@ -373,40 +373,25 @@ Return:
 // ======================================================
 // EVALUATE STUDENT ANSWER (FAIR GRADING + EXPECTED ANSWER)
 // ======================================================
+
 const evaluateAnswer = async (question, answer, viva) => {
     const questionMaxScore = getQuestionMaxScore(viva);
-    const cleanAnswer = String(answer || "").trim();
-
-    if (!cleanAnswer) {
-        return {
-            score: 0,
-            maxScore: questionMaxScore,
-            feedback: "No answer was recorded. Try sharing any key point, date, place, or example you remember.",
-            expectedAnswer: "",
-            isCorrect: false
-        };
-    }
 
     const messages = [
         {
             role: "system",
             content: `
-You are a friendly, encouraging, and fair school viva examiner evaluating spoken/voice-typed student answers.
+You are a friendly, encouraging, and fair school viva examiner.
 
 Evaluate the student's answer out of ${questionMaxScore}.
 
-Grading Principles:
-1. Judge meaning, concepts, facts, dates, places, and incidents—NOT exact textbook wording or spelling.
-2. Account for speech-to-text / voice-typing mistakes (phonetic spellings, missing punctuation, or minor misheard words) when the intended meaning is clear.
-3. For multi-part questions, reward the student fairly for every valid point or sub-part they get right instead of anchoring on low partial marks.
-4. Use these clear score bands out of ${questionMaxScore}:
-   - 80%–100%: Accurate core concept + key facts/dates/places/incidents or clear reasoning.
-   - 60%–75%: Main concept and key facts/incidents are right, even if brief or missing one minor detail.
-   - 40%–55%: Partial right answer or a valid relevant point/example given, even if incomplete.
-   - 15%–35%: Only a loose/vague connection to the topic with minimal accurate details.
-   - 0%: Blank or completely unrelated/off-topic.
-5. Keep "feedback" short, warm, and constructive (1–2 lines) stating what worked and how to make it even stronger.
-6. Provide "expectedAnswer": a concise, accurate model answer for student learning.
+Rules:
+1. Avoid overly strict grading or exact-wording demands.
+2. If the student gives a related, relevant, or partially correct point (even without exact textbook wording), award fair partial marks (for example, around 25% to 45% of ${questionMaxScore} when a relevant concept or related point is mentioned).
+3. Accept short, spoken, or simple answers if the core idea is understandable.
+4. Only award 0 if the answer is completely empty or completely off-topic/unrelated.
+5. Feedback must be short, friendly, and constructive like a helpful viva teacher.
+6. Also provide "expectedAnswer": a concise, clear model/correct answer for the student to learn from.
 
 Return ONLY valid JSON.
 `
@@ -423,12 +408,12 @@ Question:
 ${question}
 
 Student Answer:
-${cleanAnswer}
+${answer || "[No answer provided]"}
 
 Return:
 {
-    "score": 7,
-    "feedback": "Good answer! You covered the main idea clearly; adding one more key detail will make it complete.",
+    "score": 3,
+    "feedback": "Good related attempt! You touched on the key idea; adding a bit more detail will boost your score.",
     "expectedAnswer": "Concise accurate answer for this question.",
     "isCorrect": true
 }
@@ -439,26 +424,27 @@ Return:
     const content = await callGroq(messages, 900, true);
     const result = parseAIResponse(content);
 
-    const rawScore = Number(result.score);
-    const feedback = typeof result.feedback === "string" ? result.feedback.trim() : "";
+    const score = Number(result.score);
 
-    if (!Number.isFinite(rawScore) || rawScore < 0 || rawScore > questionMaxScore || !feedback) {
+    if (
+        !Number.isFinite(score) ||
+        score < 0 ||
+        score > questionMaxScore ||
+        typeof result.feedback !== "string" ||
+        typeof result.isCorrect !== "boolean"
+    ) {
         throw new Error("Invalid AI evaluation");
     }
 
-    const isCorrect =
-        typeof result.isCorrect === "boolean"
-            ? result.isCorrect
-            : rawScore >= questionMaxScore * 0.5;
-
     return {
-        score: Math.round(rawScore * 100) / 100,
+        score: Math.round(score * 100) / 100,
         maxScore: questionMaxScore,
-        feedback,
+        feedback: result.feedback.trim(),
         expectedAnswer: String(result.expectedAnswer || "").trim(),
-        isCorrect
+        isCorrect: result.isCorrect
     };
 };
+
 // ======================================================
 // 1. GET AVAILABLE VIVAS
 // ======================================================

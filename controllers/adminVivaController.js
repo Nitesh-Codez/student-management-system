@@ -365,7 +365,9 @@ exports.updateViva = async (req, res) => {
         const finalSubject = String(subject ?? "").trim();
         const finalStartDate = startDate ?? start_date;
         const finalEndDate = endDate ?? end_date;
-        const finalStatus = String(status ?? "Draft").trim();
+
+        const rawStatus = String(status ?? "Draft").trim();
+        const finalStatus = rawStatus === "Closed" ? "Inactive" : rawStatus;
 
         const finalTotalQuestions = Number(totalQuestions ?? total_questions);
         const finalDuration = Number(durationMinutes ?? duration_minutes);
@@ -419,10 +421,10 @@ exports.updateViva = async (req, res) => {
             });
         }
 
-        if (!["Draft", "Active", "Inactive", "Closed"].includes(finalStatus)) {
+        if (!["Draft", "Active", "Inactive"].includes(finalStatus)) {
             return res.status(400).json({
                 success: false,
-                message: "Invalid viva status"
+                message: "Status must be Draft, Active, or Inactive"
             });
         }
 
@@ -524,6 +526,14 @@ exports.updateViva = async (req, res) => {
 
         console.error("Update Viva Error:", error);
 
+        if (error?.code === "23514") {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid status value for viva check constraint",
+                error: error.message
+            });
+        }
+
         return res.status(500).json({
             success: false,
             message: "Unable to update viva",
@@ -533,7 +543,6 @@ exports.updateViva = async (req, res) => {
         if (client) client.release();
     }
 };
-
 // ======================================================
 // 5. ACTIVATE / DEACTIVATE VIVA
 // ======================================================

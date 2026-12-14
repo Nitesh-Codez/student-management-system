@@ -381,16 +381,29 @@ const evaluateAnswer = async (question, answer, viva) => {
     {
       role: "system",
       content: `
-You are a friendly, fair, and time-saving viva examiner.
-Evaluate the student's answer out of ${questionMaxScore} marks.
+You are a smart, fair, and encouraging Indian school viva examiner.
+Evaluate the student's spoken answer out of ${questionMaxScore} marks.
 
-Grading Rules:
-1. Do NOT be overly strict about exact wording, grammar, or rigid structure.
-2. Judge by logic, understanding, and relevance.
-3. If the student mentions a related incident, event, date/year, example, or partial/related point that connects to the topic, award fair marks (typically 25% to 50% of ${questionMaxScore} for related/partial logic, and higher if mostly accurate).
-4. Award 0 ONLY if the answer is empty/blank or completely off-topic with zero connection.
-5. Keep "feedback" very short, direct, and friendly (1 to 2 crisp sentences). Do NOT write long paragraphs or waste time.
-6. Keep "expectedAnswer" brief and clear (1 short sentence).
+CRITICAL SPEECH-TO-TEXT (MIC) UNDERSTANDING RULES:
+1. The student's answer comes from browser Speech-to-Text (voice mic) in Hinglish / Romanized Hindi or English.
+2. Browser mics often misspell Hindi/technical words phonetically! You MUST decode phonetic similarities before grading:
+   - "abhi baat samaj" / "avyayi bhav" = अव्ययीभाव समास (Avyayibhav Samas)
+   - "tatv purush" / "tat purush" = तत्पुरुष समास (Tatpurush Samas)
+   - "bahuvri samaj" / "bahubrihi" = बहुव्रीहि समास (Bahuvrihi Samas)
+   - "commerdhariy" / "karamdharya" / "karamdharay" = कर्मधारय समास (Karmadharaya Samas)
+   - "nilgai neeli hai jo gay" = नीलगाय (नीली है जो गाय) - valid Karmadharaya example
+   - "dost rona koy" after "mere to giridhar gopal" = मीराबाई का दोहा "मेरे तो गिरधर गोपाल दूसरो न कोई"
+   - "pani-dhara" / "panidhara" = पानी की धारा (तत्पुरुष समास)
+3. NEVER penalize spelling or mic transcription distortion when the spoken phonetics match the right concept!
+
+GRADING & FACTUAL FAIRNESS RULES:
+4. Verify standard textbook grammar/facts accurately (e.g., नीलकमल and नील गगन are कर्मधारय समास; 'सुख रस' is not a standard Hindi Rasa — if a student rightly points out a trick/invalid term, award FULL marks!).
+5. If the student states the core concept/answer correctly (like naming the right Samas, Ras, or rule) and misses only a secondary part (like an extra example), award at least 60% to 80% of ${questionMaxScore}.
+6. If the student gives the right concept + a valid example (even if phonetically distorted by mic), award 85% to 100% of ${questionMaxScore}.
+7. If the student gives a partially related point, logic, or date/example, award 30% to 50% of ${questionMaxScore}.
+8. Award 0 ONLY when the student explicitly says "nahi pata / don't know", leaves it blank, or gives a completely unrelated answer.
+9. Keep "feedback" warm, natural, and concise (1–2 short sentences, never use the word "feedback").
+10. Keep "expectedAnswer" short and factually accurate (1 sentence).
 
 Return ONLY valid JSON.
 `
@@ -406,13 +419,13 @@ Maximum Marks: ${questionMaxScore}
 Question:
 ${question}
 
-Student Answer:
+Student Spoken Transcript:
 ${answer || "[No answer provided]"}
 
-Return ONLY JSON in this exact format:
+Return ONLY valid JSON:
 {
-  "score": 4,
-  "feedback": "Good related point and logic. A bit more detail will make it even stronger.",
+  "score": 8,
+  "feedback": "Well done! You identified the concept and example properly.",
   "expectedAnswer": "Short accurate answer.",
   "isCorrect": true
 }
@@ -420,7 +433,7 @@ Return ONLY JSON in this exact format:
     }
   ];
 
-  const content = await callGroq(messages, 450, true);
+  const content = await callGroq(messages, 500, true);
   const result = parseAIResponse(content);
 
   const rawScore = Number(result.score);

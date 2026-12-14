@@ -502,6 +502,7 @@ Return ONLY valid JSON:
     isCorrect,
   };
 };
+
 //======================================================
 // 1. GET AVAILABLE VIVAS
 // ======================================================
@@ -1049,6 +1050,7 @@ exports.getNextQuestion = async (req, res) => {
             `SELECT
                 a.*,
                 v.subject,
+                v.title,
                 v.class_name,
                 v.difficulty,
                 v.end_date
@@ -1069,130 +1071,107 @@ exports.getNextQuestion = async (req, res) => {
         }
 
         const attempt = result.rows[0];
+        const attemptedCount = Number(attempt.attempted_questions || 0);
+        const totalQuestions = Number(attempt.total_questions || 0);
 
-        if (attempt.current_question) {
-            return res.json({
-                success: true,
-                resumed: true,
-                completed: false,
-                question: attempt.current_question,
-                topic: attempt.current_topic,
-                questionNumber: attempt.current_question_number,
-                totalQuestions: attempt.total_questions,
-                questionMaxScore: DEFAULT_MAX_SCORE
-            });
-        }
-
-        const nextNumber =
-            Number(attempt.attempted_questions) + 1;
-
-        if (nextNumber > Number(attempt.total_questions)) {
+        if (totalQuestions > 0 && attemptedCount >= totalQuestions) {
             return res.json({
                 success: true,
                 completed: true,
-                message: "All questions answered"
+                done: true,
+                questionNumber: totalQuestions,
+                totalQuestions
             });
         }
 
-        const historyResult = await db.query(
-            `SELECT
-                question_number,
-                topic_name,
-                question,
-                student_answer,
-                score,
-                feedback,
-                is_correct
-             FROM student_viva_answers
-             WHERE attempt_id = $1
-             ORDER BY question_number ASC`,
-            [attemptId]
-        );
+        if (attempt.current_question && attempt.current_question_number) {
+            return res.json({
+                success: true,
+                completed: false,
+                question: attempt.current_question,
+                topic: attempt.current_topic || attempt.subject || "",
+                questionNumber: Number(attempt.current_question_number),
+                totalQuestions
+            });
+        }
 
         const topics = await getVivaTopics(attempt.viva_id);
 
-        const nextQuestion = await generateQuestion(
+        const historyRes = await db.query(
+            `SELECT
+                topic_name,
+                question,
+                student_answer,
+                score
+             FROM student_viva_answers
+             WHERE attempt_id = $1
+             ORDER BY question_number ASC, id ASC`,
+            [attemptId]
+        );
+
+        const nextQuestionData = await generateQuestion(
             attempt,
             topics,
-            historyResult.rows
+            historyRes.rows || []
         );
+
+        const nextQuestionNumber = attemptedCount + 1;
 
         client = await db.connect();
         await client.query("BEGIN");
 
-        const saved = await client.query(
+        const locked = await client.query(
+            `SELECT *
+             FROM student_viva_attempts
+             WHERE id = $1
+               AND student_id = $2
+               AND status = 'In Progress'
+             FOR UPDATE`,
+            [attemptId, studentId]
+        );
+
+        if (!locked.rows.length) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({
+                success: false,
+                message: "Active attempt not found"
+            });
+        }
+
+        const updatedAttemptRes = await client.query(
             `UPDATE student_viva_attempts
              SET current_question = $1,
                  current_topic = $2,
                  current_question_number = $3
-             WHERE id = $4
-               AND student_id = $5
-               AND status = 'In Progress'
-               AND current_question IS NULL
-               AND attempted_questions = $6
+             WHERE id = $4 AND student_id = $5
              RETURNING *`,
             [
-                nextQuestion.question,
-                nextQuestion.topic,
-                nextNumber,
+                nextQuestionData.question,
+                nextQuestionData.topic,
+                nextQuestionNumber,
                 attemptId,
-                studentId,
-                Number(attempt.attempted_questions)
+                studentId
             ]
         );
 
-        if (!saved.rows.length) {
-            const latest = await client.query(
-                `SELECT *
-                 FROM student_viva_attempts
-                 WHERE id = $1 AND student_id = $2`,
-                [attemptId, studentId]
-            );
-
-            await client.query("COMMIT");
-
-            const current = latest.rows[0];
-
-            if (!current) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Attempt not found"
-                });
-            }
-
-            return res.json({
-                success: true,
-                resumed: true,
-                completed: false,
-                question: current.current_question,
-                topic: current.current_topic,
-                questionNumber: current.current_question_number,
-                totalQuestions: current.total_questions,
-                questionMaxScore: DEFAULT_MAX_SCORE
-            });
-        }
-
         await client.query("COMMIT");
+
+        const updated = updatedAttemptRes.rows[0];
 
         return res.json({
             success: true,
-            resumed: false,
             completed: false,
-            message: "New AI question generated",
-            question: nextQuestion.question,
-            topic: nextQuestion.topic,
-            questionNumber: nextNumber,
-            totalQuestions: attempt.total_questions,
-            questionMaxScore: DEFAULT_MAX_SCORE
+            question: updated.current_question,
+            topic: updated.current_topic,
+            questionNumber: Number(updated.current_question_number),
+            totalQuestions
         });
-
     } catch (error) {
         if (client) {
             await client.query("ROLLBACK").catch(() => {});
         }
 
-        return sendError(res, error, "Unable to generate next question");
-
+        return sendError(res, error, "Unable to fetch next question");
     } finally {
         if (client) client.release();
     }

@@ -373,9 +373,36 @@ Return:
 // ======================================================
 // EVALUATE STUDENT ANSWER (FAIR GRADING + EXPECTED ANSWER)
 // ======================================================
+const isMathsSubject = (viva) => {
+  const subj = String(viva?.subject || "").toLowerCase();
+  const title = String(viva?.title || "").toLowerCase();
+  return (
+    subj.includes("math") ||
+    subj.includes("ganit") ||
+    title.includes("math")
+  );
+};
+
+const normalizeBoolean = (val, fallback = false) => {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "number") return val > 0;
+  if (typeof val === "string") {
+    const clean = val.trim().toLowerCase();
+    if (["true", "yes", "1", "correct"].includes(clean)) return true;
+    if (["false", "no", "0", "incorrect"].includes(clean)) return false;
+  }
+  return fallback;
+};
 
 const evaluateAnswer = async (question, answer, viva) => {
-  const questionMaxScore = getQuestionMaxScore(viva);
+  const rawMax = Number(getQuestionMaxScore(viva));
+  const questionMaxScore = Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 10;
+  const mathsMode = isMathsSubject(viva);
+
+  const mathsRule = mathsMode
+    ? `
+11. MATHEMATICS DIRECT-ANSWER RULE: This is a Maths viva. Students answer orally/textually without showing step-by-step calculations. Award FULL marks (${questionMaxScore}) if the final numerical value, expression, or formula is correct, even if steps are omitted.`
+    : "";
 
   const messages = [
     {
@@ -387,13 +414,13 @@ Evaluate the student's spoken answer out of ${questionMaxScore} marks.
 CRITICAL SPEECH-TO-TEXT (MIC) UNDERSTANDING RULES:
 1. The student's answer comes from browser Speech-to-Text (voice mic) in Hinglish / Romanized Hindi or English.
 2. Browser mics often misspell Hindi/technical words phonetically! You MUST decode phonetic similarities before grading:
-   - "abhi baat samaj" / "avyayi bhav" = अव्ययीभाव समास (Avyayibhav Samas)
-   - "tatv purush" / "tat purush" = तत्पुरुष समास (Tatpurush Samas)
-   - "bahuvri samaj" / "bahubrihi" = बहुव्रीहि समास (Bahuvrihi Samas)
-   - "commerdhariy" / "karamdharya" / "karamdharay" = कर्मधारय समास (Karmadharaya Samas)
-   - "nilgai neeli hai jo gay" = नीलगाय (नीली है जो गाय) - valid Karmadharaya example
-   - "dost rona koy" after "mere to giridhar gopal" = मीराबाई का दोहा "मेरे तो गिरधर गोपाल दूसरो न कोई"
-   - "pani-dhara" / "panidhara" = पानी की धारा (तत्पुरुष समास)
+  - "abhi baat samaj" / "avyayi bhav" = अव्ययीभाव समास (Avyayibhav Samas)
+  - "tatv purush" / "tat purush" = तत्पुरुष समास (Tatpurush Samas)
+  - "bahuvri samaj" / "bahubrihi" = बहुव्रीहि समास (Bahuvrihi Samas)
+  - "commerdhariy" / "karamdharya" / "karamdharay" = कर्मधारय समास (Karmadharaya Samas)
+  - "nilgai neeli hai jo gay" = नीलगाय (नीली है जो गाय) - valid Karmadharaya example
+  - "dost rona koy" after "mere to giridhar gopal" = मीराबाई का दोहा "मेरे तो गिरधर गोपाल दूसरो न कोई"
+  - "pani-dhara" / "panidhara" = पानी की धारा (तत्पुरुष समास)
 3. NEVER penalize spelling or mic transcription distortion when the spoken phonetics match the right concept!
 
 GRADING & FACTUAL FAIRNESS RULES:
@@ -403,17 +430,17 @@ GRADING & FACTUAL FAIRNESS RULES:
 7. If the student gives a partially related point, logic, or date/example, award 30% to 50% of ${questionMaxScore}.
 8. Award 0 ONLY when the student explicitly says "nahi pata / don't know", leaves it blank, or gives a completely unrelated answer.
 9. Keep "feedback" warm, natural, and concise (1–2 short sentences, never use the word "feedback").
-10. Keep "expectedAnswer" short and factually accurate (1 sentence).
+10. Keep "expectedAnswer" short and factually accurate (1 sentence).${mathsRule}
 
 Return ONLY valid JSON.
-`
+`.trim(),
     },
     {
       role: "user",
       content: `
-Class: ${viva.class_name || "N/A"}
-Subject: ${viva.subject || "General"}
-Difficulty: ${viva.difficulty || "Medium"}
+Class: ${viva?.class_name || "N/A"}
+Subject: ${viva?.subject || "General"}
+Difficulty: ${viva?.difficulty || "Medium"}
 Maximum Marks: ${questionMaxScore}
 
 Question:
@@ -429,33 +456,53 @@ Return ONLY valid JSON:
   "expectedAnswer": "Short accurate answer.",
   "isCorrect": true
 }
-`
-    }
+`.trim(),
+    },
   ];
 
   const content = await callGroq(messages, 500, true);
-  const result = parseAIResponse(content);
+  const parsed = parseAIResponse(content);
+  const result =
+    parsed && typeof parsed === "object"
+      ? parsed.data && typeof parsed.data === "object"
+        ? parsed.data
+        : parsed
+      : null;
+
+  if (!result || typeof result !== "object") {
+    throw new Error("Invalid AI evaluation payload");
+  }
 
   const rawScore = Number(result.score);
-  if (
-    !Number.isFinite(rawScore) ||
-    typeof result.feedback !== "string" ||
-    typeof result.isCorrect !== "boolean"
-  ) {
-    throw new Error("Invalid AI evaluation");
+  if (!Number.isFinite(rawScore)) {
+    throw new Error("Invalid AI evaluation score");
   }
 
   const clampedScore = Math.min(questionMaxScore, Math.max(0, rawScore));
+  const roundedScore = Math.round(clampedScore * 100) / 100;
+
+  const isCorrect = normalizeBoolean(
+    result.isCorrect,
+    roundedScore >= questionMaxScore * 0.6
+  );
+
+  const cleanFeedback =
+    String(result.feedback || "")
+      .replace(/\bfeedback\b/gi, "")
+      .trim() ||
+    (isCorrect
+      ? "Good answer! You explained the main point clearly."
+      : "Try to state the core concept or answer directly.");
 
   return {
-    score: Math.round(clampedScore * 100) / 100,
+    score: roundedScore,
     maxScore: questionMaxScore,
-    feedback: result.feedback.trim(),
+    feedback: cleanFeedback,
     expectedAnswer: String(result.expectedAnswer || "").trim(),
-    isCorrect: result.isCorrect
+    isCorrect,
   };
 };
-// ======================================================
+//======================================================
 // 1. GET AVAILABLE VIVAS
 // ======================================================
 

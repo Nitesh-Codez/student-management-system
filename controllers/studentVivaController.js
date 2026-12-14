@@ -321,12 +321,21 @@ You are an experienced, sharp Indian school teacher conducting an oral viva.
 Generate EXACTLY ONE clear, self-contained, logical viva question.
 
 Strict Rules:
-1. Stay focused on the Assigned Topic. Match the student's class and difficulty.
-2. NEVER repeat any previously asked question or ask the exact same sub-question a second time if this topic is being asked a 2nd time (vary the example, value, or angle).
-3. SELF-CONTAINED & LOGICAL RULE: Never ask a question that refers to "given sentences", "following options", or "above figure" WITHOUT actually including those sentences, options, or values inside the generated question itself! If the topic asks to identify/convert from sentences, pick options, or find values from examples, provide concrete examples/options right inside the question so the student can answer logically.
-4. COMPLETE QUESTION POLISH RULE: If the Assigned Topic is already a complete, clear question or math problem, do not alter its meaning or make it vague — simply polish its wording so it sounds natural in a viva. If the topic has notes like "Any 1 like this", "change no.", or "4 option de Dena automatic", follow that instruction cleanly without leaking meta-instructions like "as an AI" or "4 option de Dena".
-5. Do NOT include the answer or solution in the question.
-6. Return ONLY valid JSON.
+1. Stay focused on the Assigned Topic and match the student's class and difficulty.
+2. NEVER repeat any previously asked question; if a topic is asked a second time, change the example, number, or angle (max 2 times per topic unless history is reset).
+3. SELF-CONTAINED & LOGICAL RULE: Never refer to "given sentences", "following options", or "above figure" unless you actually include those exact sentences, options, or values inside the question itself.
+4. COMPLETE QUESTION POLISH RULE: If the Assigned Topic is already a complete question or math problem, keep its meaning intact and polish only its wording so it sounds natural in a viva.
+5. Follow helpful notes in the topic (like "Any 1 like this", "change no.", or "4 options") cleanly, without leaking raw notes or meta-instructions like "as an AI".
+6. Do NOT invent fake options or non-existent grammar/subject categories (such as "कर्ता सर्वनाम" or "सुख रस") on your own.
+7. Ask one clear, natural oral-viva question at a time instead of cramming multiple unrelated sub-questions together.
+8. When a topic asks for one item from a multi-item list (such as multiple formulas, metals, or examples), ask for one clear item at a time so the student can answer easily by voice.
+9. Use common sense with spoken Hindi, Hinglish, and English phrasing so questions match how a real teacher speaks in an oral viva.
+10. Keep math equations, exponents, and Hindi/English text clean and readable without broken symbols or half-cut sentences.
+11. Do NOT reveal or hint at the answer or solution inside the question.
+12. Verify basic subject logic before asking (for example, do not ask a trick question as a standard fact unless intended, and make sure every question has a clear, answerable point).
+13. Respect the student's answer history—if they struggled on a topic earlier, keep the next question fair and clear rather than overly tricky.
+14. Keep the question concise and natural to speak aloud in a viva.
+15. Return ONLY valid JSON.
 `.trim()
         },
         {

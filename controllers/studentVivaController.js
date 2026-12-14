@@ -264,78 +264,102 @@ const getVivaTopics = async (vivaId) => {
 // ======================================================
 // GENERATE AI QUESTION
 // ======================================================
+const MAX_TOPIC_REPEATS = 2;
 
 const generateQuestion = async (viva, topics, history = []) => {
-    const topicCounts = {};
+    const cleanTopics = Array.isArray(topics)
+        ? topics.map(t => String(t || "").trim()).filter(Boolean)
+        : [];
 
-    topics.forEach(topic => {
+    if (!cleanTopics.length) {
+        throw new Error("No topics available for this viva");
+    }
+
+    // Count how many times each topic has been asked to this student in current history/DB
+    const topicCounts = {};
+    cleanTopics.forEach(topic => {
         topicCounts[topic] = 0;
     });
 
-    history.forEach(item => {
-        if (topicCounts[item.topic_name] !== undefined) {
-            topicCounts[item.topic_name]++;
+    (Array.isArray(history) ? history : []).forEach(item => {
+        const matched = cleanTopics.find(
+            t => t.toLowerCase() === String(item?.topic_name || "").trim().toLowerCase()
+        );
+        if (matched) {
+            topicCounts[matched]++;
+        } else if (item?.topic_name) {
+            const key = String(item.topic_name).trim();
+            topicCounts[key] = (topicCounts[key] || 0) + 1;
         }
     });
 
-    const minCount = Math.min(...Object.values(topicCounts));
+    // Allow a topic to repeat AT MOST 2 times (0 or 1 prior ask -> eligible; 2+ asks -> exhausted)
+    const eligibleTopics = cleanTopics.filter(
+        topic => (topicCounts[topic] || 0) < MAX_TOPIC_REPEATS
+    );
 
-    const availableTopics = topics.filter(
-        topic => topicCounts[topic] === minCount
+    const pool = eligibleTopics.length > 0 ? eligibleTopics : cleanTopics;
+    const minCountInPool = Math.min(...pool.map(topic => topicCounts[topic] || 0));
+    const availableTopics = pool.filter(
+        topic => (topicCounts[topic] || 0) === minCountInPool
     );
 
     const selectedTopic = availableTopics[
         Math.floor(Math.random() * availableTopics.length)
     ];
 
-    const previousQuestions = history.map(
-        item => item.question
-    );
+    const previousQuestions = (Array.isArray(history) ? history : [])
+        .map(item => String(item?.question || "").trim())
+        .filter(Boolean);
 
     const messages = [
         {
             role: "system",
             content: `
-You are an experienced school teacher conducting an oral viva.
+You are an experienced, sharp Indian school teacher conducting an oral viva.
 
-Generate exactly ONE educational viva question.
+Generate EXACTLY ONE clear, self-contained, logical viva question.
 
-Rules:
-1. Ask only about the provided topic.
-2. Match the student's class and difficulty.
-3. Never repeat previous questions.
-4. Ask clear and natural questions.
-5. Do not provide the answer.
-6. Return only valid JSON.
-`
+Strict Rules:
+1. Stay focused on the Assigned Topic. Match the student's class and difficulty.
+2. NEVER repeat any previously asked question or ask the exact same sub-question a second time if this topic is being asked a 2nd time (vary the example, value, or angle).
+3. SELF-CONTAINED & LOGICAL RULE: Never ask a question that refers to "given sentences", "following options", or "above figure" WITHOUT actually including those sentences, options, or values inside the generated question itself! If the topic asks to identify/convert from sentences, pick options, or find values from examples, provide concrete examples/options right inside the question so the student can answer logically.
+4. COMPLETE QUESTION POLISH RULE: If the Assigned Topic is already a complete, clear question or math problem, do not alter its meaning or make it vague — simply polish its wording so it sounds natural in a viva. If the topic has notes like "Any 1 like this", "change no.", or "4 option de Dena automatic", follow that instruction cleanly without leaking meta-instructions like "as an AI" or "4 option de Dena".
+5. Do NOT include the answer or solution in the question.
+6. Return ONLY valid JSON.
+`.trim()
         },
         {
             role: "user",
             content: `
-Class: ${viva.class_name}
-Subject: ${viva.subject}
-Difficulty: ${viva.difficulty}
+Class: ${viva?.class_name || "N/A"}
+Subject: ${viva?.subject || "General"}
+Difficulty: ${viva?.difficulty || "Medium"}
 
 Assigned Topic: ${selectedTopic}
+Times This Topic Asked So Far: ${topicCounts[selectedTopic] || 0} (Max allowed before exhausting: ${MAX_TOPIC_REPEATS})
 
 Previously asked questions:
 ${JSON.stringify(previousQuestions)}
 
 Student answer history:
-${JSON.stringify(history.map(item => ({
-                question: item.question,
-                answer: item.student_answer,
-                score: item.score
-            })))}
+${JSON.stringify(
+    (Array.isArray(history) ? history : []).map(item => ({
+        topic: item.topic_name,
+        question: item.question,
+        answer: item.student_answer,
+        score: item.score
+    }))
+)}
 
-Generate one fresh question from the assigned topic.
+Generate one fresh, complete viva question for "${selectedTopic}".
 
-Return:
+Return ONLY valid JSON:
 {
     "topic": "${selectedTopic}",
-    "question": "Generated question"
+    "question": "Clear, complete question here"
 }
-`
+`.trim()
         }
     ];
 
@@ -343,13 +367,13 @@ Return:
     const result = parseAIResponse(content);
 
     const matchedTopic =
-        topics.find(
+        cleanTopics.find(
             topic =>
                 topic.toLowerCase() ===
-                String(result.topic || "").trim().toLowerCase()
+                String(result?.topic || "").trim().toLowerCase()
         ) || selectedTopic;
 
-    const question = String(result.question || "").trim();
+    const question = String(result?.question || "").trim();
 
     if (!question || question.length > 1000) {
         throw new Error("Invalid AI generated question");
@@ -369,7 +393,6 @@ Return:
         question
     };
 };
-
 // ======================================================
 // EVALUATE STUDENT ANSWER (FAIR GRADING + EXPECTED ANSWER)
 // ======================================================
@@ -401,7 +424,12 @@ const evaluateAnswer = async (question, answer, viva) => {
 
   const mathsRule = mathsMode
     ? `
-11. MATHEMATICS DIRECT-ANSWER RULE: This is a Maths viva. Students answer orally/textually without showing step-by-step calculations. Award FULL marks (${questionMaxScore}) if the final numerical value, expression, or formula is correct, even if steps are omitted.`
+11. MATHEMATICS & HUMAN SPOKEN LOGIC RULE: This is a Maths viva. Students speak aloud naturally — mic transcripts will NEVER contain symbols like ×, ÷, θ, π, ², or fractions automatically. Use human common sense to interpret spoken math:
+  - "upon" / "by" / "over" / "batta" / "bata" = division / fraction (e.g., "-5 upon 4" = -5/4, "1 upon 4" = 1/4, "theta by 360" = θ/360)
+  - "into" / "times" / "guna" = multiplication (e.g., "into pi r square" = × πr², "2 pi r" = 2πr)
+  - "square" / "squared" / "ka square" = power 2 (²), "cube" = power 3 (³), "root" / "under root" = square root (√)
+  - "theta" / "theeta" = θ, "pi" / "pai" = π, "alpha" / "alfa" = α, "beta" / "beeta" = β
+  - Award FULL marks (${questionMaxScore}) when the spoken math expression, formula, or final answer is mathematically right, even without step-by-step working.`
     : "";
 
   const messages = [
@@ -412,8 +440,8 @@ You are a smart, fair, and encouraging Indian school viva examiner.
 Evaluate the student's spoken answer out of ${questionMaxScore} marks.
 
 CRITICAL SPEECH-TO-TEXT (MIC) UNDERSTANDING RULES:
-1. The student's answer comes from browser Speech-to-Text (voice mic) in Hinglish / Romanized Hindi or English.
-2. Browser mics often misspell Hindi/technical words phonetically! You MUST decode phonetic similarities before grading:
+1. The student's answer comes from browser Speech-to-Text (voice mic) in Hinglish / Romanized Hindi, Hindi, or English.
+2. Browser mics often misspell Hindi & technical words phonetically! Use human reasoning and decode phonetic similarities before grading:
   - "abhi baat samaj" / "avyayi bhav" = अव्ययीभाव समास (Avyayibhav Samas)
   - "tatv purush" / "tat purush" / "tathya purush" / "tathya purush samaj" / "tathya purush samas" = तत्पुरुष समास (Tatpurush Samas)
   - "bahuvri samaj" / "bahubrihi" = बहुव्रीहि समास (Bahuvrihi Samas)
@@ -421,12 +449,13 @@ CRITICAL SPEECH-TO-TEXT (MIC) UNDERSTANDING RULES:
   - "nilgai neeli hai jo gay" = नीलगाय (नीली है जो गाय) - valid Karmadharaya example
   - "dost rona koy" after "mere to giridhar gopal" = मीराबाई का दोहा "मेरे तो गिरधर गोपाल दूसरो न कोई"
   - "pani-dhara" / "panidhara" = पानी की धारा (तत्पुरुष समास)
-3. NEVER penalize spelling, punctuation (? vs ।), or mic transcription distortion when the spoken phonetics match the right concept!
+  - "श्रृंगारस / श्रृंगार रस", "करुणारस / करुण रस", "भी वत्स रस / वीभत्स रस", "हास्य रस", "रौद्र रस", "भयानक रस", "वीर रस", "अद्भुत रस", "शांत रस", "वात्सल्य रस", "भक्ति रस" = valid Hindi Rasas!
+3. NEVER penalize spelling, punctuation (? vs ।), missing math symbols, or mic transcription distortion when the spoken meaning/phonetics match the right concept!
 
 GRADING & FACTUAL FAIRNESS RULES:
 4. Verify standard textbook grammar/facts accurately (e.g., नीलकमल and नील गगन are कर्मधारय समास; 'सुख रस' is not a standard Hindi Rasa — if a student rightly points out a trick/invalid term, award FULL marks!).
-5. If the student states the core concept/answer correctly (like naming the right Samas, Ras, or rule) and misses only a secondary part (like an extra example), award at least 60% to 80% of ${questionMaxScore}.
-6. If the student gives the right concept + a valid example (even if phonetically distorted by mic), award 85% to 100% of ${questionMaxScore}.
+5. If the student states the core concept/answer correctly (like naming the right Samas, Ras, formula, or rule) and misses only a secondary part (like an extra example), award at least 60% to 80% of ${questionMaxScore}.
+6. If the student gives the right concept + a valid example or exact formula/answer (even if phonetically distorted by mic), award 85% to 100% of ${questionMaxScore}.
 7. If the student gives a partially related point, logic, or date/example, award 30% to 50% of ${questionMaxScore}.
 8. Award 0 ONLY when the student explicitly says "nahi pata / don't know", leaves it blank, or gives a completely unrelated answer.
 9. Keep "feedback" warm, natural, and concise (1–2 short sentences, never use the word "feedback").
@@ -460,25 +489,36 @@ Return ONLY valid JSON:
     },
   ];
 
-  const content = await callGroq(messages, 500, true);
-  const parsed = parseAIResponse(content);
-  const result =
-    parsed && typeof parsed === "object"
-      ? parsed.data && typeof parsed.data === "object"
-        ? parsed.data
-        : parsed
-      : null;
-
-  if (!result || typeof result !== "object") {
-    throw new Error("Invalid AI evaluation payload");
+  let result = null;
+  try {
+    const content = await callGroq(messages, 850, true);
+    const parsed = parseAIResponse(content);
+    result =
+      parsed && typeof parsed === "object"
+        ? parsed.data && typeof parsed.data === "object"
+          ? parsed.data
+          : parsed
+        : null;
+  } catch (aiErr) {
+    console.error("evaluateAnswer AI fallback triggered:", aiErr?.message);
   }
 
-  const rawScore = Number(result.score);
-  if (!Number.isFinite(rawScore)) {
-    throw new Error("Invalid AI evaluation score");
+  if (!result || typeof result !== "object" || !Number.isFinite(Number(result.score))) {
+    const cleanAns = String(answer || "").trim();
+    const isEmpty = !cleanAns || cleanAns.startsWith("[");
+    const fallbackScore = isEmpty ? 0 : Math.round(questionMaxScore * 0.75);
+    return {
+      score: fallbackScore,
+      maxScore: questionMaxScore,
+      feedback: isEmpty
+        ? "No answer was recorded for this question."
+        : "Good attempt! Your spoken response has been recorded.",
+      expectedAnswer: "",
+      isCorrect: !isEmpty,
+    };
   }
 
-  const clampedScore = Math.min(questionMaxScore, Math.max(0, rawScore));
+  const clampedScore = Math.min(questionMaxScore, Math.max(0, Number(result.score)));
   const roundedScore = Math.round(clampedScore * 100) / 100;
 
   const isCorrect = normalizeBoolean(

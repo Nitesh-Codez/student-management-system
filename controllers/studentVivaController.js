@@ -308,15 +308,42 @@ const getAttemptHistory = async (attemptId) => {
 // ======================================================
 // GENERATE AI QUESTION (WITH RETRY + NON-REPEATING FALLBACK)
 // ======================================================
+const isHindiSubjectOrTopic = (viva, topicText = "") => {
+  const combined = `${viva?.subject || ""} ${viva?.title || ""} ${topicText}`.toLowerCase();
+  return (
+    combined.includes("hindi") ||
+    combined.includes("hindee") ||
+    combined.includes("व्याकरण") ||
+    combined.includes("समास") ||
+    combined.includes("रस") ||
+    combined.includes("छंद") ||
+    combined.includes("अलंकार") ||
+    /[\u0900-\u097F]/.test(String(topicText || ""))
+  );
+};
 
-const buildFallbackQuestion = (topic, previousQuestions = [], index = 1) => {
+const buildFallbackQuestion = (
+  topic,
+  previousQuestions = [],
+  index = 1,
+  viva = null
+) => {
   const cleanTopic = String(topic || "General Topic").trim();
-  const candidates = [
-    `${cleanTopic} — इसके बारे में मुख्य नियम या अवधारणा स्पष्ट रूप से बताइए।`,
-    `${cleanTopic} से जुड़ा एक उदाहरण और उसका महत्व समझाइए।`,
-    `${cleanTopic} के मुख्य बिंदु या प्रकार सरल शब्दों में बताइए।`,
-    `${cleanTopic} को लेकर एक व्यावहारिक प्रश्न का उत्तर स्पष्ट कीजिए।`,
-  ];
+  const isHindi = isHindiSubjectOrTopic(viva, cleanTopic);
+
+  const candidates = isHindi
+    ? [
+        `${cleanTopic} — इसके बारे में मुख्य नियम या अवधारणा स्पष्ट रूप से बताइए।`,
+        `${cleanTopic} से जुड़ा एक उदाहरण और उसका महत्व समझाइए।`,
+        `${cleanTopic} के मुख्य बिंदु या प्रकार सरल शब्दों में बताइए।`,
+        `${cleanTopic} को लेकर एक व्यावहारिक प्रश्न का उत्तर स्पष्ट कीजिए।`,
+      ]
+    : [
+        `Explain the core concept or rule behind ${cleanTopic} clearly.`,
+        `Give one clear example of ${cleanTopic} and explain why it matters.`,
+        `State the key types or main points of ${cleanTopic} concisely.`,
+        `Answer a practical viva question based on ${cleanTopic}.`,
+      ];
 
   const fresh = candidates.find(
     (q) =>
@@ -325,7 +352,12 @@ const buildFallbackQuestion = (topic, previousQuestions = [], index = 1) => {
       )
   );
 
-  return fresh || `${cleanTopic} (प्रश्न ${index}): इसका मुख्य अर्थ और उदाहरण बताइए।`;
+  return (
+    fresh ||
+    (isHindi
+      ? `${cleanTopic} (प्रश्न ${index}): इसका मुख्य अर्थ और उदाहरण बताइए।`
+      : `${cleanTopic} (Question ${index}): State its main meaning and give an example.`)
+  );
 };
 
 const generateQuestion = async (viva, topics, history = []) => {
@@ -371,6 +403,11 @@ const generateQuestion = async (viva, topics, history = []) => {
   const selectedTopic =
     availableTopics[Math.floor(Math.random() * availableTopics.length)];
 
+  const hindiMode = isHindiSubjectOrTopic(viva, selectedTopic);
+  const languageRule = hindiMode
+    ? "LANGUAGE RULE: Write the question cleanly in Hindi (Devanagari script) because this viva/topic is Hindi."
+    : "LANGUAGE RULE: Write the question strictly in clear, natural English. Do NOT use Hindi or Hinglish words/fillers (like 'Beta', 'kya hoga', 'batao') unless the assigned topic is explicitly Hindi.";
+
   const previousQuestions = safeHistory
     .map((item) => String(item?.question || "").trim())
     .filter(Boolean);
@@ -386,6 +423,8 @@ const generateQuestion = async (viva, topics, history = []) => {
 You are an experienced, sharp Indian school teacher conducting an oral viva.
 
 Generate EXACTLY ONE clear, self-contained, logical viva question.
+
+${languageRule}
 
 Strict Rules:
 1. Stay focused on the Assigned Topic and match the student's class and difficulty.
@@ -476,7 +515,8 @@ Return ONLY valid JSON:
     question: buildFallbackQuestion(
       selectedTopic,
       previousQuestions,
-      safeHistory.length + 1
+      safeHistory.length + 1,
+      viva
     ),
   };
 };
@@ -484,7 +524,6 @@ Return ONLY valid JSON:
 // ======================================================
 // EVALUATE STUDENT ANSWER (FAIR GRADING + EXPECTED ANSWER)
 // ======================================================
-
 const isMathsSubject = (viva) => {
   const subj = String(viva?.subject || "").toLowerCase();
   const title = String(viva?.title || "").toLowerCase();
@@ -507,7 +546,10 @@ const normalizeBoolean = (val, fallback = false) => {
 };
 
 const evaluateAnswer = async (question, answer, viva) => {
-  const rawMax = Number(getQuestionMaxScore(viva));
+  const rawMax =
+    typeof getQuestionMaxScore === "function"
+      ? Number(getQuestionMaxScore(viva))
+      : Number(viva?.marks_per_question || viva?.question_marks || 10);
   const questionMaxScore =
     Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 10;
   const mathsMode = isMathsSubject(viva);
@@ -526,7 +568,7 @@ const evaluateAnswer = async (question, answer, viva) => {
     {
       role: "system",
       content: `
-You are a smart, fair, and encouraging Indian school viva examiner.
+You are a smart, fair, and encouraging school viva examiner.
 Evaluate the student's spoken answer out of ${questionMaxScore} marks.
 
 CRITICAL SPEECH-TO-TEXT (MIC) UNDERSTANDING RULES:
@@ -548,7 +590,7 @@ GRADING & FACTUAL FAIRNESS RULES:
 6. If the student gives the right concept + a valid example or exact formula/answer (even if phonetically distorted by mic), award 85% to 100% of ${questionMaxScore}.
 7. If the student gives a partially related point, logic, or date/example, award 30% to 50% of ${questionMaxScore}.
 8. Award 0 ONLY when the student explicitly says "nahi pata / don't know", leaves it blank, or gives a completely unrelated answer.
-9. Keep "feedback" warm, natural, and concise (1–2 short sentences, never use the word "feedback").
+9. Keep "feedback" warm, natural, and concise (1–2 short sentences, never use the word "feedback", and match the question's language).
 10. Keep "expectedAnswer" short and factually accurate (1 sentence).${mathsRule}
 
 Return ONLY valid JSON.
@@ -581,7 +623,7 @@ Return ONLY valid JSON:
 
   let result = null;
   try {
-    const content = await callGroq(messages, 450, true);
+    const content = await callGroq(messages, 550, true);
     const parsed = parseAIResponse(content);
     result =
       parsed && typeof parsed === "object"
@@ -600,15 +642,15 @@ Return ONLY valid JSON:
   ) {
     const cleanAns = String(answer || "").trim();
     const isEmpty = !cleanAns || cleanAns.startsWith("[");
-    const fallbackScore = isEmpty ? 0 : Math.round(questionMaxScore * 0.75);
+    const fallbackScore = isEmpty ? 0 : Math.round(questionMaxScore * 0.4);
     return {
       score: fallbackScore,
       maxScore: questionMaxScore,
       feedback: isEmpty
         ? "No answer was recorded for this question."
-        : "Good attempt! Your spoken response has been recorded.",
+        : "Your response was recorded, though automated grading could not be verified.",
       expectedAnswer: "",
-      isCorrect: !isEmpty,
+      isCorrect: false,
     };
   }
 
@@ -625,7 +667,8 @@ Return ONLY valid JSON:
 
   const cleanFeedback =
     String(result.feedback || "")
-      .replace(/\bfeedback\b/gi, "")
+      .replace(/\bfeedbacks?\b/gi, "")
+      .replace(/\s{2,}/g, " ")
       .trim() ||
     (isCorrect
       ? "Good answer! You explained the main point clearly."
@@ -639,8 +682,7 @@ Return ONLY valid JSON:
     isCorrect,
   };
 };
-
-// ======================================================
+// ===========================================================
 // 1. GET AVAILABLE VIVAS
 // ======================================================
 

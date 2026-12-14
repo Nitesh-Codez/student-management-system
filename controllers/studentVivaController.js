@@ -6,17 +6,22 @@ const { createClient } = require("@supabase/supabase-js");
 // ======================================================
 
 const GROQ_API_KEY = (process.env.GROQ_API_KEY || "").trim();
-const GROQ_MODEL = (
-    process.env.GROQ_MODEL || "openai/gpt-oss-20b"
-).trim();
+
+const GROQ_MODELS = [
+  process.env.GROQ_PRIMARY_MODEL || "openai/gpt-oss-20b",
+  process.env.GROQ_SECONDARY_MODEL || "qwen/qwen3.8-27b",
+  process.env.GROQ_TERTIARY_MODEL || "openai/gpt-oss-120b",
+  process.env.GROQ_QUATERNARY_MODEL || "allam-2-7b",
+].filter(Boolean);
 
 const DEFAULT_MAX_SCORE = 10;
 const MAX_QUESTIONS = 50;
 const MAX_ANSWER_LENGTH = 5000;
+const MAX_TOPIC_REPEATS = 2;
 
 const supabase = createClient(
-    process.env.SUPABASE_URL,
-    process.env.SUPABASE_SERVICE_ROLE_KEY
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
 const BUCKET = "assignments";
@@ -25,50 +30,50 @@ const BUCKET = "assignments";
 // COMMON HELPERS
 // ======================================================
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 const getStudentId = (req) => {
-    const id =
-        req.user?.id ||
-        req.user?.studentId ||
-        req.user?.student_id ||
-        req.body?.studentId ||
-        req.body?.student_id ||
-        req.query?.studentId ||
-        req.query?.student_id;
+  const id =
+    req.user?.id ||
+    req.user?.studentId ||
+    req.user?.student_id ||
+    req.body?.studentId ||
+    req.body?.student_id ||
+    req.query?.studentId ||
+    req.query?.student_id;
 
-    const studentId = Number(id);
+  const studentId = Number(id);
 
-    return Number.isInteger(studentId) && studentId > 0
-        ? studentId
-        : null;
+  return Number.isInteger(studentId) && studentId > 0 ? studentId : null;
 };
 
 const getQuestionMaxScore = () => DEFAULT_MAX_SCORE;
 
 const sendError = (res, error, message) => {
-    console.error(message, error?.message || error);
+  console.error(message, error?.message || error);
 
-    const status = Number(error?.status);
+  const status = Number(error?.status);
 
-    if ([429, 500, 502, 503, 504].includes(status)) {
-        return res.status(503).json({
-            success: false,
-            message: "AI service is temporarily unavailable. Please try again."
-        });
-    }
-
-    return res.status(500).json({
-        success: false,
-        message
+  if ([429, 500, 502, 503, 504].includes(status)) {
+    return res.status(503).json({
+      success: false,
+      message: "AI service is temporarily unavailable. Please try again.",
     });
+  }
+
+  return res.status(500).json({
+    success: false,
+    message,
+  });
 };
 
 const getStudentClass = async (studentId) => {
-    const result = await db.query(
-        "SELECT class FROM students WHERE id = $1",
-        [studentId]
-    );
+  const result = await db.query(
+    "SELECT class FROM students WHERE id = $1",
+    [studentId]
+  );
 
-    return result.rows[0]?.class || null;
+  return result.rows[0]?.class || null;
 };
 
 // ======================================================
@@ -76,145 +81,164 @@ const getStudentClass = async (studentId) => {
 // ======================================================
 
 const uploadSnapshotToAssignmentsBucket = async ({
-    attemptId,
-    studentId,
-    questionNumber,
-    imageBase64
+  attemptId,
+  studentId,
+  questionNumber,
+  imageBase64,
 }) => {
-    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
-        throw new Error("Supabase credentials missing");
-    }
+  if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+    throw new Error("Supabase credentials missing");
+  }
 
-    const cleanBase64 = String(imageBase64 || "")
-        .replace(/^data:image\/\w+;base64,/, "")
-        .trim();
+  const cleanBase64 = String(imageBase64 || "")
+    .replace(/^data:image\/\w+;base64,/, "")
+    .trim();
 
-    if (!cleanBase64) {
-        throw new Error("Invalid snapshot image data");
-    }
+  if (!cleanBase64) {
+    throw new Error("Invalid snapshot image data");
+  }
 
-    const buffer = Buffer.from(cleanBase64, "base64");
-    const filePath = `viva-snapshots/student-${studentId}/attempt-${attemptId}/q${questionNumber || 0}-${Date.now()}.jpg`;
+  const buffer = Buffer.from(cleanBase64, "base64");
+  const filePath = `viva-snapshots/student-${studentId}/attempt-${attemptId}/q${
+    questionNumber || 0
+  }-${Date.now()}.jpg`;
 
-    const { error: uploadError } = await supabase.storage
-        .from(BUCKET)
-        .upload(filePath, buffer, {
-            contentType: "image/jpeg",
-            upsert: false
-        });
+  const { error: uploadError } = await supabase.storage
+    .from(BUCKET)
+    .upload(filePath, buffer, {
+      contentType: "image/jpeg",
+      upsert: false,
+    });
 
-    if (uploadError) {
-        throw new Error(uploadError.message || "Supabase upload failed");
-    }
+  if (uploadError) {
+    throw new Error(uploadError.message || "Supabase upload failed");
+  }
 
-    const { data: publicUrlData } = supabase.storage
-        .from(BUCKET)
-        .getPublicUrl(filePath);
+  const { data: publicUrlData } = supabase.storage
+    .from(BUCKET)
+    .getPublicUrl(filePath);
 
-    return {
-        path: filePath,
-        url: publicUrlData?.publicUrl || ""
-    };
+  return {
+    path: filePath,
+    url: publicUrlData?.publicUrl || "",
+  };
 };
 
 const deleteSnapshotsFromAssignmentsBucket = async (paths = []) => {
-    const validPaths = (Array.isArray(paths) ? paths : [])
-        .map((p) => String(p || "").trim())
-        .filter(Boolean);
+  const validPaths = (Array.isArray(paths) ? paths : [])
+    .map((p) => String(p || "").trim())
+    .filter(Boolean);
 
-    if (!validPaths.length) {
-        return { deletedCount: 0, paths: [] };
-    }
+  if (!validPaths.length) {
+    return { deletedCount: 0, paths: [] };
+  }
 
-    const { error } = await supabase.storage
-        .from(BUCKET)
-        .remove(validPaths);
+  const { error } = await supabase.storage.from(BUCKET).remove(validPaths);
 
-    if (error) {
-        throw new Error(error.message || "Failed to delete photos from bucket");
-    }
+  if (error) {
+    throw new Error(error.message || "Failed to delete photos from bucket");
+  }
 
-    return {
-        deletedCount: validPaths.length,
-        paths: validPaths
-    };
+  return {
+    deletedCount: validPaths.length,
+    paths: validPaths,
+  };
 };
 
 // ======================================================
-// GROQ AI SERVICE
+// GROQ AI SERVICE (MULTI-MODEL ROTATION + RETRY)
 // ======================================================
 
-const callGroq = async (messages, maxTokens = 900, expectJson = false) => {
-    if (!GROQ_API_KEY) {
-        throw new Error("GROQ_API_KEY is missing");
-    }
+const callGroq = async (messages, maxTokens = 450, expectJson = false) => {
+  if (!GROQ_API_KEY) {
+    throw new Error("GROQ_API_KEY is missing");
+  }
 
+  let lastError = new Error("Empty Groq response");
+
+  for (const modelName of GROQ_MODELS) {
     for (let attempt = 0; attempt < 2; attempt++) {
-        const controller = new AbortController();
-        const timeout = setTimeout(
-            () => controller.abort(),
-            30000
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 30000);
+
+      try {
+        const payload = {
+          model: modelName,
+          messages,
+          temperature: 0.4,
+          max_tokens: maxTokens,
+        };
+
+        if (expectJson) {
+          payload.response_format = { type: "json_object" };
+        }
+
+        const response = await fetch(
+          "https://api.groq.com/openai/v1/chat/completions",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${GROQ_API_KEY}`,
+            },
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+          }
         );
 
-        try {
-            const payload = {
-                model: GROQ_MODEL,
-                messages,
-                temperature: 0.6,
-                max_tokens: maxTokens
-            };
+        const data = await response.json().catch(() => ({}));
 
-            if (expectJson) {
-                payload.response_format = { type: "json_object" };
-            }
-
-            const response = await fetch(
-                "https://api.groq.com/openai/v1/chat/completions",
-                {
-                    method: "POST",
-                    headers: {
-                        "Content-Type": "application/json",
-                        Authorization: `Bearer ${GROQ_API_KEY}`
-                    },
-                    body: JSON.stringify(payload),
-                    signal: controller.signal
-                }
-            );
-
-            const data = await response.json().catch(() => ({}));
-
-            if (!response.ok) {
-                const error = new Error(
-                    data?.error?.message || "Groq API failed"
-                );
-
-                error.status = response.status;
-                throw error;
-            }
-
-            const msg = data?.choices?.[0]?.message;
-            let content = "";
-
-            if (typeof msg?.content === "string" && msg.content.trim()) {
-                content = msg.content.trim();
-            } else if (Array.isArray(msg?.content)) {
-                content = msg.content
-                    .map((part) =>
-                        typeof part === "string" ? part : part?.text || ""
-                    )
-                    .join(" ")
-                    .trim();
-            }
-
-            if (content) {
-                return content;
-            }
-        } finally {
-            clearTimeout(timeout);
+        if (!response.ok) {
+          const error = new Error(
+            data?.error?.message || `Groq API failed (${response.status})`
+          );
+          error.status = response.status;
+          throw error;
         }
-    }
 
-    throw new Error("Empty Groq response");
+        const msg = data?.choices?.[0]?.message;
+        let content = "";
+
+        if (typeof msg?.content === "string" && msg.content.trim()) {
+          content = msg.content.trim();
+        } else if (Array.isArray(msg?.content)) {
+          content = msg.content
+            .map((part) =>
+              typeof part === "string" ? part : part?.text || ""
+            )
+            .join(" ")
+            .trim();
+        }
+
+        if (content) {
+          return content;
+        }
+
+        lastError = new Error(`Empty Groq response from ${modelName}`);
+      } catch (err) {
+        lastError = err;
+        const status = err?.status || 0;
+        const isTransient =
+          err?.name === "AbortError" ||
+          status === 429 ||
+          status === 502 ||
+          status === 503 ||
+          status === 504;
+
+        if (!isTransient) {
+          break;
+        }
+
+        if (attempt === 0) {
+          await sleep(350);
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+  }
+
+  throw lastError;
 };
 
 // ======================================================
@@ -222,100 +246,143 @@ const callGroq = async (messages, maxTokens = 900, expectJson = false) => {
 // ======================================================
 
 const parseAIResponse = (content) => {
-    const cleaned = content
-        .replace(/```json/gi, "")
-        .replace(/```/g, "")
-        .trim();
+  const cleaned = String(content || "")
+    .replace(/```json/gi, "")
+    .replace(/```/g, "")
+    .trim();
 
-    const start = cleaned.indexOf("{");
-    const end = cleaned.lastIndexOf("}");
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
 
-    if (start === -1 || end <= start) {
-        throw new Error("Invalid AI JSON response");
-    }
+  if (start === -1 || end <= start) {
+    throw new Error("Invalid AI JSON response");
+  }
 
-    return JSON.parse(cleaned.slice(start, end + 1));
+  return JSON.parse(cleaned.slice(start, end + 1));
 };
 
 // ======================================================
-// GET ADMIN TOPICS
+// GET ADMIN TOPICS & ATTEMPT HISTORY
 // ======================================================
 
 const getVivaTopics = async (vivaId) => {
-    const result = await db.query(
-        `SELECT topic_name
-         FROM admin_viva_topics
-         WHERE viva_id = $1
-         ORDER BY id ASC`,
-        [vivaId]
-    );
+  const result = await db.query(
+    `SELECT topic_name
+     FROM admin_viva_topics
+     WHERE viva_id = $1
+     ORDER BY id ASC`,
+    [vivaId]
+  );
 
-    const topics = result.rows
-        .map(row => row.topic_name?.trim())
-        .filter(Boolean);
+  const topics = result.rows
+    .map((row) => row.topic_name?.trim())
+    .filter(Boolean);
 
-    if (!topics.length) {
-        throw new Error("No topics assigned to this viva");
-    }
+  if (!topics.length) {
+    throw new Error("No topics assigned to this viva");
+  }
 
-    return topics;
+  return topics;
+};
+
+const getAttemptHistory = async (attemptId) => {
+  const result = await db.query(
+    `SELECT
+        question_number,
+        topic_name,
+        question,
+        student_answer,
+        score,
+        max_score,
+        feedback,
+        is_correct
+     FROM student_viva_answers
+     WHERE attempt_id = $1
+     ORDER BY question_number ASC, id ASC`,
+    [attemptId]
+  );
+
+  return result.rows || [];
 };
 
 // ======================================================
-// GENERATE AI QUESTION
+// GENERATE AI QUESTION (WITH RETRY + NON-REPEATING FALLBACK)
 // ======================================================
-const MAX_TOPIC_REPEATS = 2;
+
+const buildFallbackQuestion = (topic, previousQuestions = [], index = 1) => {
+  const cleanTopic = String(topic || "General Topic").trim();
+  const candidates = [
+    `${cleanTopic} — इसके बारे में मुख्य नियम या अवधारणा स्पष्ट रूप से बताइए।`,
+    `${cleanTopic} से जुड़ा एक उदाहरण और उसका महत्व समझाइए।`,
+    `${cleanTopic} के मुख्य बिंदु या प्रकार सरल शब्दों में बताइए।`,
+    `${cleanTopic} को लेकर एक व्यावहारिक प्रश्न का उत्तर स्पष्ट कीजिए।`,
+  ];
+
+  const fresh = candidates.find(
+    (q) =>
+      !previousQuestions.some(
+        (p) => p.trim().toLowerCase() === q.toLowerCase()
+      )
+  );
+
+  return fresh || `${cleanTopic} (प्रश्न ${index}): इसका मुख्य अर्थ और उदाहरण बताइए।`;
+};
 
 const generateQuestion = async (viva, topics, history = []) => {
-    const cleanTopics = Array.isArray(topics)
-        ? topics.map(t => String(t || "").trim()).filter(Boolean)
-        : [];
+  const cleanTopics = Array.isArray(topics)
+    ? topics.map((t) => String(t || "").trim()).filter(Boolean)
+    : [];
 
-    if (!cleanTopics.length) {
-        throw new Error("No topics available for this viva");
+  if (!cleanTopics.length) {
+    throw new Error("No topics available for this viva");
+  }
+
+  const safeHistory = Array.isArray(history) ? history : [];
+  const topicCounts = {};
+  cleanTopics.forEach((topic) => {
+    topicCounts[topic] = 0;
+  });
+
+  safeHistory.forEach((item) => {
+    const matched = cleanTopics.find(
+      (t) =>
+        t.toLowerCase() === String(item?.topic_name || "").trim().toLowerCase()
+    );
+    if (matched) {
+      topicCounts[matched]++;
+    } else if (item?.topic_name) {
+      const key = String(item.topic_name).trim();
+      topicCounts[key] = (topicCounts[key] || 0) + 1;
     }
+  });
 
-    // Count how many times each topic has been asked to this student in current history/DB
-    const topicCounts = {};
-    cleanTopics.forEach(topic => {
-        topicCounts[topic] = 0;
-    });
+  const eligibleTopics = cleanTopics.filter(
+    (topic) => (topicCounts[topic] || 0) < MAX_TOPIC_REPEATS
+  );
 
-    (Array.isArray(history) ? history : []).forEach(item => {
-        const matched = cleanTopics.find(
-            t => t.toLowerCase() === String(item?.topic_name || "").trim().toLowerCase()
-        );
-        if (matched) {
-            topicCounts[matched]++;
-        } else if (item?.topic_name) {
-            const key = String(item.topic_name).trim();
-            topicCounts[key] = (topicCounts[key] || 0) + 1;
-        }
-    });
+  const pool = eligibleTopics.length > 0 ? eligibleTopics : cleanTopics;
+  const minCountInPool = Math.min(
+    ...pool.map((topic) => topicCounts[topic] || 0)
+  );
+  const availableTopics = pool.filter(
+    (topic) => (topicCounts[topic] || 0) === minCountInPool
+  );
 
-    // Allow a topic to repeat AT MOST 2 times (0 or 1 prior ask -> eligible; 2+ asks -> exhausted)
-    const eligibleTopics = cleanTopics.filter(
-        topic => (topicCounts[topic] || 0) < MAX_TOPIC_REPEATS
-    );
+  const selectedTopic =
+    availableTopics[Math.floor(Math.random() * availableTopics.length)];
 
-    const pool = eligibleTopics.length > 0 ? eligibleTopics : cleanTopics;
-    const minCountInPool = Math.min(...pool.map(topic => topicCounts[topic] || 0));
-    const availableTopics = pool.filter(
-        topic => (topicCounts[topic] || 0) === minCountInPool
-    );
+  const previousQuestions = safeHistory
+    .map((item) => String(item?.question || "").trim())
+    .filter(Boolean);
 
-    const selectedTopic = availableTopics[
-        Math.floor(Math.random() * availableTopics.length)
-    ];
+  const previousLower = new Set(
+    previousQuestions.map((q) => q.trim().toLowerCase())
+  );
 
-    const previousQuestions = (Array.isArray(history) ? history : [])
-        .map(item => String(item?.question || "").trim())
-        .filter(Boolean);
-
-    const messages = [
-        {
-            role: "system",
-            content: `
+  const messages = [
+    {
+      role: "system",
+      content: `
 You are an experienced, sharp Indian school teacher conducting an oral viva.
 
 Generate EXACTLY ONE clear, self-contained, logical viva question.
@@ -336,11 +403,11 @@ Strict Rules:
 13. Respect the student's answer history—if they struggled on a topic earlier, keep the next question fair and clear rather than overly tricky.
 14. Keep the question concise and natural to speak aloud in a viva.
 15. Return ONLY valid JSON.
-`.trim()
-        },
-        {
-            role: "user",
-            content: `
+`.trim(),
+    },
+    {
+      role: "user",
+      content: `
 Class: ${viva?.class_name || "N/A"}
 Subject: ${viva?.subject || "General"}
 Difficulty: ${viva?.difficulty || "Medium"}
@@ -353,58 +420,71 @@ ${JSON.stringify(previousQuestions)}
 
 Student answer history:
 ${JSON.stringify(
-    (Array.isArray(history) ? history : []).map(item => ({
-        topic: item.topic_name,
-        question: item.question,
-        answer: item.student_answer,
-        score: item.score
-    }))
-)}
+        safeHistory.map((item) => ({
+          topic: item.topic_name,
+          question: item.question,
+          answer: item.student_answer,
+          score: item.score,
+        }))
+      )}
 
 Generate one fresh, complete viva question for "${selectedTopic}".
 
 Return ONLY valid JSON:
 {
-    "topic": "${selectedTopic}",
-    "question": "Clear, complete question here"
+  "topic": "${selectedTopic}",
+  "question": "Clear, complete question here"
 }
-`.trim()
-        }
-    ];
+`.trim(),
+    },
+  ];
 
-    const content = await callGroq(messages, 900, true);
-    const result = parseAIResponse(content);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const content = await callGroq(messages, 450, true);
+      const result = parseAIResponse(content);
 
-    const matchedTopic =
+      const matchedTopic =
         cleanTopics.find(
-            topic =>
-                topic.toLowerCase() ===
-                String(result?.topic || "").trim().toLowerCase()
+          (topic) =>
+            topic.toLowerCase() ===
+            String(result?.topic || "").trim().toLowerCase()
         ) || selectedTopic;
 
-    const question = String(result?.question || "").trim();
+      const question = String(result?.question || "").trim();
 
-    if (!question || question.length > 1000) {
-        throw new Error("Invalid AI generated question");
+      if (
+        question &&
+        question.length <= 1000 &&
+        !previousLower.has(question.toLowerCase())
+      ) {
+        return {
+          topic: matchedTopic,
+          question,
+        };
+      }
+    } catch (err) {
+      console.error(
+        `generateQuestion attempt ${attempt + 1} failed:`,
+        err?.message
+      );
     }
+  }
 
-    const repeated = previousQuestions.some(
-        previous =>
-            previous.trim().toLowerCase() === question.toLowerCase()
-    );
-
-    if (repeated) {
-        throw new Error("AI generated a repeated question");
-    }
-
-    return {
-        topic: matchedTopic,
-        question
-    };
+  return {
+    topic: selectedTopic,
+    question: buildFallbackQuestion(
+      selectedTopic,
+      previousQuestions,
+      safeHistory.length + 1
+    ),
+  };
 };
+
 // ======================================================
 // EVALUATE STUDENT ANSWER (FAIR GRADING + EXPECTED ANSWER)
 // ======================================================
+
 const isMathsSubject = (viva) => {
   const subj = String(viva?.subject || "").toLowerCase();
   const title = String(viva?.title || "").toLowerCase();
@@ -428,17 +508,18 @@ const normalizeBoolean = (val, fallback = false) => {
 
 const evaluateAnswer = async (question, answer, viva) => {
   const rawMax = Number(getQuestionMaxScore(viva));
-  const questionMaxScore = Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 10;
+  const questionMaxScore =
+    Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 10;
   const mathsMode = isMathsSubject(viva);
 
   const mathsRule = mathsMode
     ? `
 11. MATHEMATICS & HUMAN SPOKEN LOGIC RULE: This is a Maths viva. Students speak aloud naturally — mic transcripts will NEVER contain symbols like ×, ÷, θ, π, ², or fractions automatically. Use human common sense to interpret spoken math:
-  - "upon" / "by" / "over" / "batta" / "bata" = division / fraction (e.g., "-5 upon 4" = -5/4, "1 upon 4" = 1/4, "theta by 360" = θ/360)
-  - "into" / "times" / "guna" = multiplication (e.g., "into pi r square" = × πr², "2 pi r" = 2πr)
-  - "square" / "squared" / "ka square" = power 2 (²), "cube" = power 3 (³), "root" / "under root" = square root (√)
-  - "theta" / "theeta" = θ, "pi" / "pai" = π, "alpha" / "alfa" = α, "beta" / "beeta" = β
-  - Award FULL marks (${questionMaxScore}) when the spoken math expression, formula, or final answer is mathematically right, even without step-by-step working.`
+- "upon" / "by" / "over" / "batta" / "bata" = division / fraction (e.g., "-5 upon 4" = -5/4, "1 upon 4" = 1/4, "theta by 360" = θ/360)
+- "into" / "times" / "guna" = multiplication (e.g., "into pi r square" = × πr², "2 pi r" = 2πr)
+- "square" / "squared" / "ka square" = power 2 (²), "cube" = power 3 (³), "root" / "under root" = square root (√)
+- "theta" / "theeta" = θ, "pi" / "pai" = π, "alpha" / "alfa" = α, "beta" / "beeta" = β
+- Award FULL marks (${questionMaxScore}) when the spoken math expression, formula, or final answer is mathematically right, even without step-by-step working.`
     : "";
 
   const messages = [
@@ -451,14 +532,14 @@ Evaluate the student's spoken answer out of ${questionMaxScore} marks.
 CRITICAL SPEECH-TO-TEXT (MIC) UNDERSTANDING RULES:
 1. The student's answer comes from browser Speech-to-Text (voice mic) in Hinglish / Romanized Hindi, Hindi, or English.
 2. Browser mics often misspell Hindi & technical words phonetically! Use human reasoning and decode phonetic similarities before grading:
-  - "abhi baat samaj" / "avyayi bhav" = अव्ययीभाव समास (Avyayibhav Samas)
-  - "tatv purush" / "tat purush" / "tathya purush" / "tathya purush samaj" / "tathya purush samas" = तत्पुरुष समास (Tatpurush Samas)
-  - "bahuvri samaj" / "bahubrihi" = बहुव्रीहि समास (Bahuvrihi Samas)
-  - "commerdhariy" / "karamdharya" / "karamdharay" / "karm dhaara" / "karmdhara" = कर्मधारय समास (Karmadharaya Samas)
-  - "nilgai neeli hai jo gay" = नीलगाय (नीली है जो गाय) - valid Karmadharaya example
-  - "dost rona koy" after "mere to giridhar gopal" = मीराबाई का दोहा "मेरे तो गिरधर गोपाल दूसरो न कोई"
-  - "pani-dhara" / "panidhara" = पानी की धारा (तत्पुरुष समास)
-  - "श्रृंगारस / श्रृंगार रस", "करुणारस / करुण रस", "भी वत्स रस / वीभत्स रस", "हास्य रस", "रौद्र रस", "भयानक रस", "वीर रस", "अद्भुत रस", "शांत रस", "वात्सल्य रस", "भक्ति रस" = valid Hindi Rasas!
+- "abhi baat samaj" / "avyayi bhav" = अव्ययीभाव समास (Avyayibhav Samas)
+- "tatv purush" / "tat purush" / "tathya purush" / "tathya purush samaj" / "tathya purush samas" = तत्पुरुष समास (Tatpurush Samas)
+- "bahuvri samaj" / "bahubrihi" = बहुव्रीहि समास (Bahuvrihi Samas)
+- "commerdhariy" / "karamdharya" / "karamdharay" / "karm dhaara" / "karmdhara" = कर्मधारय समास (Karmadharaya Samas)
+- "nilgai neeli hai jo gay" = नीलगाय (नीली है जो गाय) - valid Karmadharaya example
+- "dost rona koy" after "mere to giridhar gopal" = मीराबाई का दोहा "मेरे तो गिरधर गोपाल दूसरो न कोई"
+- "pani-dhara" / "panidhara" = पानी की धारा (तत्पुरुष समास)
+- "श्रृंगारस / श्रृंगार रस", "करुणारस / करुण रस", "भी वत्स रस / वीभत्स रस", "हास्य रस", "रौद्र रस", "भयानक रस", "वीर रस", "अद्भुत रस", "शांत रस", "वात्सल्य रस", "भक्ति रस" = valid Hindi Rasas!
 3. NEVER penalize spelling, punctuation (? vs ।), missing math symbols, or mic transcription distortion when the spoken meaning/phonetics match the right concept!
 
 GRADING & FACTUAL FAIRNESS RULES:
@@ -500,7 +581,7 @@ Return ONLY valid JSON:
 
   let result = null;
   try {
-    const content = await callGroq(messages, 850, true);
+    const content = await callGroq(messages, 450, true);
     const parsed = parseAIResponse(content);
     result =
       parsed && typeof parsed === "object"
@@ -512,7 +593,11 @@ Return ONLY valid JSON:
     console.error("evaluateAnswer AI fallback triggered:", aiErr?.message);
   }
 
-  if (!result || typeof result !== "object" || !Number.isFinite(Number(result.score))) {
+  if (
+    !result ||
+    typeof result !== "object" ||
+    !Number.isFinite(Number(result.score))
+  ) {
     const cleanAns = String(answer || "").trim();
     const isEmpty = !cleanAns || cleanAns.startsWith("[");
     const fallbackScore = isEmpty ? 0 : Math.round(questionMaxScore * 0.75);
@@ -527,7 +612,10 @@ Return ONLY valid JSON:
     };
   }
 
-  const clampedScore = Math.min(questionMaxScore, Math.max(0, Number(result.score)));
+  const clampedScore = Math.min(
+    questionMaxScore,
+    Math.max(0, Number(result.score))
+  );
   const roundedScore = Math.round(clampedScore * 100) / 100;
 
   const isCorrect = normalizeBoolean(
@@ -550,6 +638,495 @@ Return ONLY valid JSON:
     expectedAnswer: String(result.expectedAnswer || "").trim(),
     isCorrect,
   };
+};
+
+// ======================================================
+// 1. GET AVAILABLE VIVAS
+// ======================================================
+
+exports.getAvailableVivas = async (req, res) => {
+  try {
+    const studentId = getStudentId(req);
+
+    if (!studentId) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid student ID required",
+      });
+    }
+
+    const className = await getStudentClass(studentId);
+
+    if (!className) {
+      return res.status(404).json({
+        success: false,
+        message: "Student class not found",
+      });
+    }
+
+    const result = await db.query(
+      `SELECT
+          v.*,
+          COALESCE(
+              ARRAY_AGG(DISTINCT t.topic_name)
+              FILTER (WHERE t.id IS NOT NULL),
+              '{}'
+          ) AS topics,
+          CASE
+              WHEN CURRENT_DATE < v.start_date THEN 'Upcoming'
+              WHEN CURRENT_DATE > v.end_date THEN 'Expired'
+              ELSE 'Available'
+          END AS availability_status
+       FROM admin_vivas v
+       LEFT JOIN admin_viva_topics t
+          ON t.viva_id = v.id
+       WHERE LOWER(TRIM(v.class_name)) = LOWER(TRIM($1))
+         AND LOWER(TRIM(v.status)) = 'active'
+         AND v.end_date >= CURRENT_DATE
+       GROUP BY v.id
+       ORDER BY v.start_date ASC`,
+      [className]
+    );
+
+    const vivasWithMarks = result.rows.map((row) => ({
+      ...row,
+      question_max_score: DEFAULT_MAX_SCORE,
+      total_max_score: DEFAULT_MAX_SCORE * (Number(row.total_questions) || 0),
+    }));
+
+    return res.json({
+      success: true,
+      studentId,
+      studentClass: className,
+      total: vivasWithMarks.length,
+      vivas: vivasWithMarks,
+    });
+  } catch (error) {
+    return sendError(res, error, "Unable to fetch available vivas");
+  }
+};
+
+// ======================================================
+// 2. START VIVA
+// ======================================================
+
+exports.startViva = async (req, res) => {
+  let client;
+
+  try {
+    const studentId = getStudentId(req);
+    const vivaId = Number(req.params.id);
+
+    if (!studentId || !Number.isInteger(vivaId) || vivaId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid student or viva ID",
+      });
+    }
+
+    const className = await getStudentClass(studentId);
+
+    if (!className) {
+      return res.status(404).json({
+        success: false,
+        message: "Student class not found",
+      });
+    }
+
+    const existing = await db.query(
+      `SELECT *
+       FROM student_viva_attempts
+       WHERE viva_id = $1
+         AND student_id = $2
+         AND status = 'In Progress'
+       ORDER BY id DESC
+       LIMIT 1`,
+      [vivaId, studentId]
+    );
+
+    if (existing.rows.length) {
+      const attempt = existing.rows[0];
+
+      return res.json({
+        success: true,
+        message: "Existing viva resumed",
+        attemptId: attempt.id,
+        question: attempt.current_question,
+        topic: attempt.current_topic,
+        questionNumber: attempt.current_question_number,
+        totalQuestions: attempt.total_questions,
+        questionMaxScore: DEFAULT_MAX_SCORE,
+        totalMaxScore: DEFAULT_MAX_SCORE * Number(attempt.total_questions),
+        needsNextQuestion: !attempt.current_question,
+      });
+    }
+
+    const vivaResult = await db.query(
+      `SELECT *
+       FROM admin_vivas
+       WHERE id = $1
+         AND LOWER(TRIM(class_name)) = LOWER(TRIM($2))
+         AND LOWER(TRIM(status)) = 'active'
+         AND CURRENT_DATE BETWEEN start_date AND end_date`,
+      [vivaId, className]
+    );
+
+    if (!vivaResult.rows.length) {
+      return res.status(404).json({
+        success: false,
+        message: "Viva unavailable or expired",
+      });
+    }
+
+    const viva = vivaResult.rows[0];
+    const totalQuestions = Number(viva.total_questions);
+
+    if (
+      !Number.isInteger(totalQuestions) ||
+      totalQuestions < 1 ||
+      totalQuestions > MAX_QUESTIONS
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid question configuration",
+      });
+    }
+
+    const topics = await getVivaTopics(vivaId);
+    const firstQuestion = await generateQuestion(viva, topics, []);
+
+    client = await db.connect();
+    await client.query("BEGIN");
+
+    const lockedViva = await client.query(
+      `SELECT *
+       FROM admin_vivas
+       WHERE id = $1
+         AND LOWER(TRIM(class_name)) = LOWER(TRIM($2))
+         AND LOWER(TRIM(status)) = 'active'
+         AND CURRENT_DATE BETWEEN start_date AND end_date
+       FOR UPDATE`,
+      [vivaId, className]
+    );
+
+    if (!lockedViva.rows.length) {
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        success: false,
+        message: "Viva is no longer available",
+      });
+    }
+
+    const count = await client.query(
+      `SELECT COUNT(*)::INTEGER AS total
+       FROM student_viva_attempts
+       WHERE viva_id = $1 AND student_id = $2`,
+      [vivaId, studentId]
+    );
+
+    if (
+      Number(count.rows[0].total) >= Number(lockedViva.rows[0].attempt_limit)
+    ) {
+      await client.query("ROLLBACK");
+
+      return res.status(403).json({
+        success: false,
+        message: "Viva attempt limit reached",
+      });
+    }
+
+    const inserted = await client.query(
+      `INSERT INTO student_viva_attempts
+       (
+          viva_id,
+          student_id,
+          total_questions,
+          current_question,
+          current_topic,
+          current_question_number
+       )
+       VALUES ($1, $2, $3, $4, $5, 1)
+       RETURNING *`,
+      [
+        vivaId,
+        studentId,
+        totalQuestions,
+        firstQuestion.question,
+        firstQuestion.topic,
+      ]
+    );
+
+    await client.query("COMMIT");
+
+    const attempt = inserted.rows[0];
+
+    return res.status(201).json({
+      success: true,
+      message: "AI Viva started successfully",
+      attemptId: attempt.id,
+      question: firstQuestion.question,
+      topic: firstQuestion.topic,
+      questionNumber: 1,
+      totalQuestions,
+      durationMinutes: viva.duration_minutes || null,
+      questionMaxScore: DEFAULT_MAX_SCORE,
+      totalMaxScore: DEFAULT_MAX_SCORE * totalQuestions,
+    });
+  } catch (error) {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
+
+    return sendError(res, error, "Unable to start viva");
+  } finally {
+    if (client) client.release();
+  }
+};
+
+// ======================================================
+// 3. SUBMIT ANSWER AND EVALUATE
+// ======================================================
+
+exports.submitVivaAnswer = async (req, res) => {
+  let client;
+
+  try {
+    const studentId = getStudentId(req);
+    const attemptId = Number(req.params.attemptId);
+    const answer = req.body?.answer;
+
+    if (!studentId || !Number.isInteger(attemptId) || attemptId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid student or attempt ID",
+      });
+    }
+
+    if (
+      typeof answer !== "string" ||
+      !answer.trim() ||
+      answer.trim().length > MAX_ANSWER_LENGTH
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid answer",
+      });
+    }
+
+    const result = await db.query(
+      `SELECT
+          a.*,
+          v.subject,
+          v.class_name,
+          v.difficulty,
+          v.title,
+          v.end_date
+       FROM student_viva_attempts a
+       JOIN admin_vivas v ON v.id = a.viva_id
+       WHERE a.id = $1
+         AND a.student_id = $2
+         AND a.status = 'In Progress'
+         AND CURRENT_DATE <= v.end_date`,
+      [attemptId, studentId]
+    );
+
+    if (!result.rows.length) {
+      return res.status(404).json({
+        success: false,
+        message: "Active viva attempt not found",
+      });
+    }
+
+    const attempt = result.rows[0];
+
+    if (!attempt.current_question) {
+      return res.status(400).json({
+        success: false,
+        message: "No pending question",
+      });
+    }
+
+    const question = attempt.current_question;
+    const questionNumber = Number(attempt.current_question_number);
+
+    const evaluation = await evaluateAnswer(question, answer.trim(), attempt);
+
+    client = await db.connect();
+    await client.query("BEGIN");
+
+    const locked = await client.query(
+      `SELECT *
+       FROM student_viva_attempts
+       WHERE id = $1
+         AND student_id = $2
+         AND status = 'In Progress'
+         AND current_question_number = $3
+         AND current_question = $4
+       FOR UPDATE`,
+      [attemptId, studentId, questionNumber, question]
+    );
+
+    if (!locked.rows.length) {
+      await client.query("ROLLBACK");
+
+      return res.status(409).json({
+        success: false,
+        message: "Question already submitted or changed",
+      });
+    }
+
+    const saved = await client.query(
+      `INSERT INTO student_viva_answers
+       (
+          attempt_id,
+          question_number,
+          topic_name,
+          question,
+          student_answer,
+          score,
+          max_score,
+          feedback,
+          is_correct
+       )
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       RETURNING *`,
+      [
+        attemptId,
+        questionNumber,
+        attempt.current_topic,
+        question,
+        answer.trim(),
+        evaluation.score,
+        DEFAULT_MAX_SCORE,
+        evaluation.feedback,
+        evaluation.isCorrect,
+      ]
+    );
+
+    const updatedAttempt = await client.query(
+      `UPDATE student_viva_attempts
+       SET attempted_questions = COALESCE(attempted_questions, 0) + 1,
+           total_score = COALESCE(total_score, 0) + $1
+       WHERE id = $2
+       RETURNING *`,
+      [evaluation.score, attemptId]
+    );
+
+    await client.query("COMMIT");
+
+    const totalQuestions = Number(attempt.total_questions) || 0;
+    const hasMoreQuestions = questionNumber < totalQuestions;
+
+    return res.json({
+      success: true,
+      answer: saved.rows[0],
+      evaluation,
+      attempt: updatedAttempt.rows[0],
+      hasMoreQuestions,
+      completed: !hasMoreQuestions,
+    });
+  } catch (error) {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
+
+    return sendError(res, error, "Unable to submit answer");
+  } finally {
+    if (client) client.release();
+  }
+};
+
+// ======================================================
+// 4. GET NEXT QUESTION (/next)
+// ======================================================
+
+exports.getNextQuestion = async (req, res) => {
+  try {
+    const studentId = getStudentId(req);
+    const attemptId = Number(req.params.attemptId);
+
+    if (!studentId || !Number.isInteger(attemptId) || attemptId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid student or attempt ID",
+      });
+    }
+
+    const result = await db.query(
+      `SELECT
+          a.*,
+          v.subject,
+          v.class_name,
+          v.difficulty,
+          v.title,
+          v.end_date
+       FROM student_viva_attempts a
+       JOIN admin_vivas v ON v.id = a.viva_id
+       WHERE a.id = $1
+         AND a.student_id = $2`,
+      [attemptId, studentId]
+    );
+
+    if (!result.rows.length) {
+      return res.status(404).json({
+        success: false,
+        message: "Viva attempt not found",
+      });
+    }
+
+    const attempt = result.rows[0];
+    const totalQuestions = Number(attempt.total_questions) || 0;
+    const currentNum = Number(attempt.current_question_number) || 1;
+    const attemptedCount = Number(attempt.attempted_questions) || 0;
+
+    if (
+      attempt.status === "Completed" ||
+      attemptedCount >= totalQuestions
+    ) {
+      await db.query(
+        `UPDATE student_viva_attempts
+         SET status = 'Completed',
+             current_question = NULL,
+             completed_at = COALESCE(completed_at, NOW())
+         WHERE id = $1`,
+        [attemptId]
+      );
+
+      return res.json({
+        success: true,
+        completed: true,
+        done: true,
+      });
+    }
+
+    const nextQuestionNumber = Math.min(totalQuestions, currentNum + 1);
+    const history = await getAttemptHistory(attemptId);
+    const topics = await getVivaTopics(attempt.viva_id);
+
+    const nextQ = await generateQuestion(attempt, topics, history);
+
+    await db.query(
+      `UPDATE student_viva_attempts
+       SET current_question = $1,
+           current_topic = $2,
+           current_question_number = $3
+       WHERE id = $4`,
+      [nextQ.question, nextQ.topic, nextQuestionNumber, attemptId]
+    );
+
+    return res.json({
+      success: true,
+      completed: false,
+      done: false,
+      question: nextQ.question,
+      topic: nextQ.topic,
+      questionNumber: nextQuestionNumber,
+      totalQuestions,
+    });
+  } catch (error) {
+    return sendError(res, error, "Unable to generate next question");
+  }
 };
 //======================================================
 // 1. GET AVAILABLE VIVAS

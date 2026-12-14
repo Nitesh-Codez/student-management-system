@@ -415,13 +415,13 @@ CRITICAL SPEECH-TO-TEXT (MIC) UNDERSTANDING RULES:
 1. The student's answer comes from browser Speech-to-Text (voice mic) in Hinglish / Romanized Hindi or English.
 2. Browser mics often misspell Hindi/technical words phonetically! You MUST decode phonetic similarities before grading:
   - "abhi baat samaj" / "avyayi bhav" = अव्ययीभाव समास (Avyayibhav Samas)
-  - "tatv purush" / "tat purush" = तत्पुरुष समास (Tatpurush Samas)
+  - "tatv purush" / "tat purush" / "tathya purush" / "tathya purush samaj" / "tathya purush samas" = तत्पुरुष समास (Tatpurush Samas)
   - "bahuvri samaj" / "bahubrihi" = बहुव्रीहि समास (Bahuvrihi Samas)
-  - "commerdhariy" / "karamdharya" / "karamdharay" = कर्मधारय समास (Karmadharaya Samas)
+  - "commerdhariy" / "karamdharya" / "karamdharay" / "karm dhaara" / "karmdhara" = कर्मधारय समास (Karmadharaya Samas)
   - "nilgai neeli hai jo gay" = नीलगाय (नीली है जो गाय) - valid Karmadharaya example
   - "dost rona koy" after "mere to giridhar gopal" = मीराबाई का दोहा "मेरे तो गिरधर गोपाल दूसरो न कोई"
   - "pani-dhara" / "panidhara" = पानी की धारा (तत्पुरुष समास)
-3. NEVER penalize spelling or mic transcription distortion when the spoken phonetics match the right concept!
+3. NEVER penalize spelling, punctuation (? vs ।), or mic transcription distortion when the spoken phonetics match the right concept!
 
 GRADING & FACTUAL FAIRNESS RULES:
 4. Verify standard textbook grammar/facts accurately (e.g., नीलकमल and नील गगन are कर्मधारय समास; 'सुख रस' is not a standard Hindi Rasa — if a student rightly points out a trick/invalid term, award FULL marks!).
@@ -502,7 +502,6 @@ Return ONLY valid JSON:
     isCorrect,
   };
 };
-
 //======================================================
 // 1. GET AVAILABLE VIVAS
 // ======================================================

@@ -388,9 +388,16 @@ const generateQuestion = async (viva, topics, history = []) => {
     }
   });
 
-  const eligibleTopics = cleanTopics.filter(
-    (topic) => (topicCounts[topic] || 0) < MAX_TOPIC_REPEATS
+  // Pehle un topics ko pick karein jo abhi tak 0 baar pooche gaye hain (sab topics cover hon)
+  const unaskedTopics = cleanTopics.filter(
+    (topic) => (topicCounts[topic] || 0) === 0
   );
+  const eligibleTopics =
+    unaskedTopics.length > 0
+      ? unaskedTopics
+      : cleanTopics.filter(
+          (topic) => (topicCounts[topic] || 0) < MAX_TOPIC_REPEATS
+        );
 
   const pool = eligibleTopics.length > 0 ? eligibleTopics : cleanTopics;
   const minCountInPool = Math.min(
@@ -402,11 +409,17 @@ const generateQuestion = async (viva, topics, history = []) => {
 
   const selectedTopic =
     availableTopics[Math.floor(Math.random() * availableTopics.length)];
+  const timesAsked = topicCounts[selectedTopic] || 0;
 
   const hindiMode = isHindiSubjectOrTopic(viva, selectedTopic);
   const languageRule = hindiMode
     ? "LANGUAGE RULE: Write the question cleanly in Hindi (Devanagari script) because this viva/topic is Hindi."
-    : "LANGUAGE RULE: Write the question strictly in clear, natural English. Do NOT use Hindi or Hinglish words/fillers (like 'Beta', 'kya hoga', 'batao') unless the assigned topic is explicitly Hindi.";
+    : "LANGUAGE RULE: Write the question strictly in clear, natural English. Do NOT use Hindi, Hinglish, or French words.";
+
+  const valueRule =
+    timesAsked === 0
+      ? "VALUE & DATA RULE: If the Assigned Topic already contains numbers, balls, equations, or data (e.g., '4 red and 6 blue balls'), KEEP THOSE EXACT NUMBERS AND DETAILS inside your question. NEVER drop the numbers or say 'this bag' without stating the contents."
+      : "VALUE & DATA RULE: This topic was already asked once before. Ask a fresh variation by changing the numbers/values cleanly while keeping every number and detail explicitly stated inside the question.";
 
   const previousQuestions = safeHistory
     .map((item) => String(item?.question || "").trim())
@@ -421,27 +434,24 @@ const generateQuestion = async (viva, topics, history = []) => {
       role: "system",
       content: `
 You are an experienced, sharp Indian school teacher conducting an oral viva.
-
 Generate EXACTLY ONE clear, self-contained, logical viva question.
 
 ${languageRule}
+${valueRule}
 
 Strict Rules:
 1. Stay focused on the Assigned Topic and match the student's class and difficulty.
-2. NEVER repeat any previously asked question; if a topic is asked a second time, change the example, number, or angle (max 2 times per topic unless history is reset).
-3. SELF-CONTAINED & LOGICAL RULE: Never refer to "given sentences", "following options", or "above figure" unless you actually include those exact sentences, options, or values inside the question itself.
-4. COMPLETE QUESTION POLISH RULE: If the Assigned Topic is already a complete question or math problem, keep its meaning intact and polish only its wording so it sounds natural in a viva.
-5. Follow helpful notes in the topic (like "Any 1 like this", "change no.", or "4 options") cleanly, without leaking raw notes or meta-instructions like "as an AI".
-6. Do NOT invent fake options or non-existent grammar/subject categories (such as "कर्ता सर्वनाम" or "सुख रस") on your own.
-7. Ask one clear, natural oral-viva question at a time instead of cramming multiple unrelated sub-questions together.
-8. When a topic asks for one item from a multi-item list (such as multiple formulas, metals, or examples), ask for one clear item at a time so the student can answer easily by voice.
-9. Use common sense with spoken Hindi, Hinglish, and English phrasing so questions match how a real teacher speaks in an oral viva.
-10. Keep math equations, exponents, and Hindi/English text clean and readable without broken symbols or half-cut sentences.
-11. Do NOT reveal or hint at the answer or solution inside the question.
-12. Verify basic subject logic before asking (for example, do not ask a trick question as a standard fact unless intended, and make sure every question has a clear, answerable point).
-13. Respect the student's answer history—if they struggled on a topic earlier, keep the next question fair and clear rather than overly tricky.
-14. Keep the question concise and natural to speak aloud in a viva.
-15. Return ONLY valid JSON.
+2. NEVER repeat any previously asked question; if a topic is asked a second time, change the example, number, or angle.
+3. SELF-CONTAINED & LOGICAL RULE: NEVER refer to "this bag", "given sentences", "following options", or "above figure" unless you include those exact numbers, contents, sentences, or values inside the question itself.
+4. COMPLETE QUESTION POLISH RULE: On the first time a topic is asked, if it is already a complete question or math problem, keep its exact meaning and numbers intact and polish only its wording so it sounds natural in a viva.
+5. Follow helpful notes in the topic (like "Any 1 like this", "change no.", or "4 options") cleanly, without leaking raw notes or meta-instructions.
+6. Do NOT invent fake options or non-existent grammar/subject categories.
+7. Ask ONE clear, natural oral-viva question at a time. If the topic contains multiple sub-questions or items, pick one randomly (not always the first one).
+8. When a topic asks for one item from a multi-item list, ask for one clear item at a time.
+9. Keep math equations, exponents, and Hindi/English text clean and readable. NEVER use ^ or LaTeX dollar signs ($); always use proper Unicode superscripts and subscripts (such as x², x³, x₁, y₂, H₂O).
+10. Do NOT reveal or hint at the answer inside the question.
+11. Keep the question concise and natural to speak aloud in a viva.
+12. Return ONLY valid JSON.
 `.trim(),
     },
     {
@@ -452,27 +462,17 @@ Subject: ${viva?.subject || "General"}
 Difficulty: ${viva?.difficulty || "Medium"}
 
 Assigned Topic: ${selectedTopic}
-Times This Topic Asked So Far: ${topicCounts[selectedTopic] || 0} (Max allowed before exhausting: ${MAX_TOPIC_REPEATS})
+Times This Topic Asked So Far: ${timesAsked}
 
 Previously asked questions:
 ${JSON.stringify(previousQuestions)}
 
-Student answer history:
-${JSON.stringify(
-        safeHistory.map((item) => ({
-          topic: item.topic_name,
-          question: item.question,
-          answer: item.student_answer,
-          score: item.score,
-        }))
-      )}
-
-Generate one fresh, complete viva question for "${selectedTopic}".
+Generate one fresh, complete, self-contained viva question for "${selectedTopic}".
 
 Return ONLY valid JSON:
 {
   "topic": "${selectedTopic}",
-  "question": "Clear, complete question here"
+  "question": "Clear, complete question with all numbers/details included"
 }
 `.trim(),
     },
@@ -520,7 +520,6 @@ Return ONLY valid JSON:
     ),
   };
 };
-
 // ======================================================
 // EVALUATE STUDENT ANSWER (FAIR GRADING + EXPECTED ANSWER)
 // ======================================================

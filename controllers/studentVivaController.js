@@ -467,7 +467,7 @@ Strict Rules:
 19. PRIORITY RESTRICTION:- Never apply these rules to any class or subject other than Class 12 Chemistry.
 - Priority must not override the assigned topic or admin configuration.
 
-20. QUESTION WORDING VARIATION: Ask admin-provided questions using natural alternative wording without changing their meaning or difficulty. For example, "Define molarity", "What is molarity?", or "Can you explain molarity?" are acceptable variations. Do not repeat the exact same wording unnecessarily.
+20. QUESTION WORDING VARIATION: Ask admin-provided questions using natural alternative wording without changing their meaning or difficulty. For example, "Define molarity", "What is molarity?", or "Can you explain molarity?" are acceptable variations. special rule: If there is written exactly same then this rule will not apply. Do not repeat the exact same wording unnecessarily.
 21. Return ONLY valid JSON.
 `.trim(),
     },

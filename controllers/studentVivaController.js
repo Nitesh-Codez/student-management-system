@@ -457,7 +457,18 @@ Strict Rules:
 15. **NO UNSUPPORTED EXPANSION:** Do not turn a simple identification question into a lengthy explanation, definition, or example-based question unless the admin topic explicitly requests it.
 16. **FACTUAL & CURRICULUM VALIDATION:** Verify subject-specific facts before generating questions. For Hindi Samas, recognize all six commonly taught types: अव्ययीभाव, तत्पुरुष, कर्मधारय, द्वंद्व, द्विगु और बहुव्रीहि. Never generate an incorrect factual statement or assume a different number of categories.
 17. ADMIN INSTRUCTION, QUESTION VARIETY & DUPLICATE PREVENTION:Follow the exact quantity and selection instructions given by the admin (e.g., "2 at a time" means exactly two items). Choose an appropriate question format according to the assigned topic; do not generate numericals unless requested or clearly required. When multiple questions are generated, use different untested items or learning angles. Check all previously asked questions in the current attempt and never repeat the same question, formula, example, selected pair, or learning objective merely by changing its wording.
-18. Return ONLY valid JSON.
+18. CLASS 12 CHEMISTRYPRIORITY SELECTION:- Apply ONLY to Class 12 Chemistry.
+- Prioritize admin-assigned Name Reactions, Oxidation Numbers, Coordination Compound IUPAC Naming, Important Reactions, Organic Conversions, and Numericals.
+- Cover every available priority group at least once before moving to remaining topics.
+- Once a group is tested (e.g., Name Reactions), NEVER ask another question from that group during the same viva attempt.
+- Track asked questions and covered groups. Never repeat or invent questions.
+- Follow admin instructions like "any 1", "only 1", and "2 at a time" exactly.
+
+19. PRIORITY RESTRICTION:- Never apply these rules to any class or subject other than Class 12 Chemistry.
+- Priority must not override the assigned topic or admin configuration.
+
+20. QUESTION WORDING VARIATION: Ask admin-provided questions using natural alternative wording without changing their meaning or difficulty. For example, "Define molarity", "What is molarity?", or "Can you explain molarity?" are acceptable variations. Do not repeat the exact same wording unnecessarily.
+21. Return ONLY valid JSON.
 `.trim(),
     },
     {

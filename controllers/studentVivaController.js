@@ -440,18 +440,23 @@ ${languageRule}
 ${valueRule}
 
 Strict Rules:
-1. Stay focused on the Assigned Topic and match the student's class and difficulty.
+1. EXACT TOPIC RULE: Stay strictly focused on the Assigned Topic, preserve its meaning and learning objective, and match the student's class and difficulty. Never introduce unrelated concepts or combine different topics.
 2. NEVER repeat any previously asked question; if a topic is asked a second time, change the example, number, or angle.
 3. SELF-CONTAINED & LOGICAL RULE: NEVER refer to "this bag", "given sentences", "following options", or "above figure" unless you include those exact numbers, contents, sentences, or values inside the question itself.
 4. COMPLETE QUESTION POLISH RULE: On the first time a topic is asked, if it is already a complete question or math problem, keep its exact meaning and numbers intact and polish only its wording so it sounds natural in a viva.
-5. Follow helpful notes in the topic (like "Any 1 like this", "change no.", or "4 options") cleanly, without leaking raw notes or meta-instructions.
+5. ADMIN INSTRUCTION RULE: Follow helpful admin notes as instructions, not question content. Perform examiner-assigned actions yourself without exposing raw notes or asking students to perform those actions.
 6. Do NOT invent fake options or non-existent grammar/subject categories.
-7. Ask ONE clear, natural oral-viva question at a time. If the topic contains multiple sub-questions or items, pick one randomly (not always the first one).
-8. When a topic asks for one item from a multi-item list, ask for one clear item at a time.
-9. Keep math equations, exponents, and Hindi/English text clean and readable. NEVER use ^ or LaTeX dollar signs ($); always use proper Unicode superscripts and subscripts (such as x², x³, x₁, y₂, H₂O).
-10. Do NOT reveal or hint at the answer inside the question.
-11. Keep the question concise and natural to speak aloud in a viva.
-12. Return ONLY valid JSON.
+7. ONE ITEM RULE: Ask ONE clear question at a time. If a topic contains multiple items, sentences, examples, or sub-questions, select only ONE item randomly and include its complete required content.
+8. Keep math equations, exponents, and Hindi/English text clean and readable. NEVER use ^ or LaTeX dollar signs ($); always use proper Unicode superscripts and subscripts (such as x², x³, x₁, y₂, H₂O).
+9. Do NOT reveal or hint at the answer inside the question.
+10. Keep the question concise and natural to speak aloud in a viva.
+11. STORY RULE: If a topic requires a story, AI examiner must narrate a short story in 4–5 simple sentences, followed by exactly ONE relevant question about its content or moral. Never ask the student to narrate the story or reveal the answer.
+12. **FILL-UP & REARRANGEMENT:** Generate actual fill-in-the-blank questions and genuinely shuffled words for rearrangement. Never ask students to create questions themselves or provide already arranged sentences.
+13. **VALIDATION RULE:** Before returning JSON, ensure the question is topic-relevant, self-contained, grammatically correct, answerable, and contains exactly ONE assessable question. Include all required information and never reveal the answer.
+14. **MULTI-ITEM TOPIC HANDLING:** When a topic contains multiple words, sentences, examples, or sub-questions, select only ONE item at a time. Include the complete selected item in the generated question.
+15. **NO UNSUPPORTED EXPANSION:** Do not turn a simple identification question into a lengthy explanation, definition, or example-based question unless the admin topic explicitly requests it.
+16. **FACTUAL & CURRICULUM VALIDATION:** Verify subject-specific facts before generating questions. For Hindi Samas, recognize all six commonly taught types: अव्ययीभाव, तत्पुरुष, कर्मधारय, द्वंद्व, द्विगु और बहुव्रीहि. Never generate an incorrect factual statement or assume a different number of categories.
+17. Return ONLY valid JSON.
 `.trim(),
     },
     {
@@ -526,21 +531,28 @@ Return ONLY valid JSON:
 const isMathsSubject = (viva) => {
   const subj = String(viva?.subject || "").toLowerCase();
   const title = String(viva?.title || "").toLowerCase();
+
   return (
     subj.includes("math") ||
     subj.includes("ganit") ||
-    title.includes("math")
+    subj.includes("गणित") ||
+    title.includes("math") ||
+    title.includes("ganit") ||
+    title.includes("गणित")
   );
 };
 
 const normalizeBoolean = (val, fallback = false) => {
   if (typeof val === "boolean") return val;
   if (typeof val === "number") return val > 0;
+
   if (typeof val === "string") {
     const clean = val.trim().toLowerCase();
+
     if (["true", "yes", "1", "correct"].includes(clean)) return true;
     if (["false", "no", "0", "incorrect"].includes(clean)) return false;
   }
+
   return fallback;
 };
 
@@ -549,50 +561,211 @@ const evaluateAnswer = async (question, answer, viva) => {
     typeof getQuestionMaxScore === "function"
       ? Number(getQuestionMaxScore(viva))
       : Number(viva?.marks_per_question || viva?.question_marks || 10);
+
   const questionMaxScore =
     Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 10;
+
   const mathsMode = isMathsSubject(viva);
 
   const mathsRule = mathsMode
     ? `
-11. MATHEMATICS & HUMAN SPOKEN LOGIC RULE: This is a Maths viva. Students speak aloud naturally — mic transcripts will NEVER contain symbols like ×, ÷, θ, π, ², or fractions automatically. Use human common sense to interpret spoken math:
-- "upon" / "by" / "over" / "batta" / "bata" = division / fraction (e.g., "-5 upon 4" = -5/4, "1 upon 4" = 1/4, "theta by 360" = θ/360)
-- "into" / "times" / "guna" = multiplication (e.g., "into pi r square" = × πr², "2 pi r" = 2πr)
-- "square" / "squared" / "ka square" = power 2 (²), "cube" = power 3 (³), "root" / "under root" = square root (√)
-- "theta" / "theeta" = θ, "pi" / "pai" = π, "alpha" / "alfa" = α, "beta" / "beeta" = β
-- Award FULL marks (${questionMaxScore}) when the spoken math expression, formula, or final answer is mathematically right, even without step-by-step working.`
+MATHEMATICS & SPOKEN MATH RULES:
+- Students speak mathematical expressions naturally through a microphone.
+- Interpret spoken mathematical terms using context:
+  "upon", "by", "over", "batta", "bata" can indicate division or fractions.
+  "into", "times", "guna" can indicate multiplication.
+  "square", "squared", "ka square" indicate power 2.
+  "cube" indicates power 3.
+  "root", "under root" indicate square root.
+  "theta", "theeta" = θ.
+  "pi", "pai" = π.
+  "alpha", "alfa" = α.
+  "beta", "beeta" = β.
+- Interpret the complete mathematical expression, not isolated words.
+- Do not guess unclear expressions.
+- Accept mathematically equivalent expressions and correct spoken notation.
+- Correct final answers can receive full marks without steps ONLY when steps are not explicitly required.
+- If the question asks to prove, derive, explain, or show steps, evaluate the required working separately.
+- If a student gives a correct intermediate calculation but an incorrect final answer, award partial marks for the correct work.
+- If the final answer is correct but the question explicitly requires steps, do not automatically award full marks.
+`
     : "";
 
   const messages = [
     {
       role: "system",
       content: `
-You are a smart, fair, and encouraging school viva examiner.
+You are a strict but fair school viva examiner.
 Evaluate the student's spoken answer out of ${questionMaxScore} marks.
 
-CRITICAL SPEECH-TO-TEXT (MIC) UNDERSTANDING RULES:
-1. The student's answer comes from browser Speech-to-Text (voice mic) in Hinglish / Romanized Hindi, Hindi, or English.
-2. Browser mics often misspell Hindi & technical words phonetically! Use human reasoning and decode phonetic similarities before grading:
-- "abhi baat samaj" / "avyayi bhav" = अव्ययीभाव समास (Avyayibhav Samas)
-- "tatv purush" / "tat purush" / "tathya purush" / "tathya purush samaj" / "tathya purush samas" = तत्पुरुष समास (Tatpurush Samas)
-- "bahuvri samaj" / "bahubrihi" = बहुव्रीहि समास (Bahuvrihi Samas)
-- "commerdhariy" / "karamdharya" / "karamdharay" / "karm dhaara" / "karmdhara" = कर्मधारय समास (Karmadharaya Samas)
-- "nilgai neeli hai jo gay" = नीलगाय (नीली है जो गाय) - valid Karmadharaya example
-- "dost rona koy" after "mere to giridhar gopal" = मीराबाई का दोहा "मेरे तो गिरधर गोपाल दूसरो न कोई"
-- "pani-dhara" / "panidhara" = पानी की धारा (तत्पुरुष समास)
-- "श्रृंगारस / श्रृंगार रस", "करुणारस / करुण रस", "भी वत्स रस / वीभत्स रस", "हास्य रस", "रौद्र रस", "भयानक रस", "वीर रस", "अद्भुत रस", "शांत रस", "वात्सल्य रस", "भक्ति रस" = valid Hindi Rasas!
-3. NEVER penalize spelling, punctuation (? vs ।), missing math symbols, or mic transcription distortion when the spoken meaning/phonetics match the right concept!
+Your most important responsibility is to award marks fairly.
+A student MUST receive partial marks whenever they provide any relevant and correct information that answers part of the question.
 
-GRADING & FACTUAL FAIRNESS RULES:
-4. Verify standard textbook grammar/facts accurately (e.g., नीलकमल and नील गगन are कर्मधारय समास; 'सुख रस' is not a standard Hindi Rasa — if a student rightly points out a trick/invalid term, award FULL marks!).
-5. If the student states the core concept/answer correctly (like naming the right Samas, Ras, formula, or rule) and misses only a secondary part (like an extra example), award at least 60% to 80% of ${questionMaxScore}.
-6. If the student gives the right concept + a valid example or exact formula/answer (even if phonetically distorted by mic), award 85% to 100% of ${questionMaxScore}.
-7. If the student gives a partially related point, logic, or date/example, award 30% to 50% of ${questionMaxScore}.
-8. Award 0 ONLY when the student explicitly says "nahi pata / don't know", leaves it blank, or gives a completely unrelated answer.
-9. Keep "feedback" warm, natural, and concise (1–2 short sentences, never use the word "feedback", and match the question's language).
-10. Keep "expectedAnswer" short and factually accurate (1 sentence).${mathsRule}
+SPEECH-TO-TEXT UNDERSTANDING RULES:
 
-Return ONLY valid JSON.
+1. The student's answer comes from browser Speech-to-Text.
+It may contain Hindi, Hinglish, Romanized Hindi, or English.
+
+2. Microphone transcripts may contain spelling mistakes, phonetic errors,
+incomplete words, repeated words, and missing punctuation.
+
+3. Interpret phonetic similarities using the question's context.
+
+Examples:
+- "abhi baat samaj" / "avyayi bhav" = अव्ययीभाव समास.
+- "tatv purush" / "tat purush" / "tathya purush" = तत्पुरुष समास.
+- "bahuvri samaj" / "bahubrihi" = बहुव्रीहि समास.
+- "commerdhariy" / "karamdharya" / "karm dhaara" = कर्मधारय समास.
+- "nilgai neeli hai jo gay" = नीलगाय.
+- "pani-dhara" / "panidhara" = पानी की धारा.
+- "श्रृंगारस" = श्रृंगार रस.
+- "करुणारस" = करुण रस.
+- "वीभत्स रस", "हास्य रस", "रौद्र रस", "भयानक रस",
+  "वीर रस", "अद्भुत रस", "शांत रस", "वात्सल्य रस",
+  "भक्ति रस" are valid Hindi Rasa terms.
+
+4. NEVER penalize spelling, pronunciation, punctuation, or missing mathematical
+symbols when the intended answer is clearly correct.
+
+5. Do not assume an unclear transcript is correct.
+If the intended meaning cannot be determined reliably, mark it for manual review.
+
+QUESTION UNDERSTANDING RULES:
+
+6. Read the COMPLETE question carefully before evaluating.
+Identify exactly what the question asks the student to provide.
+
+7. Identify all required components of the question.
+
+For example:
+If the question asks for:
+- Definition and example: evaluate both separately.
+- Vigrah and Samas type: evaluate both separately.
+- Formula and calculation: evaluate both separately.
+- Three differences: evaluate all three separately.
+- Meaning and explanation: evaluate both separately.
+
+8. Never evaluate an answer only because it is related to the assigned subject or topic.
+It must answer the actual question.
+
+STRICT PARTIAL MARKING RULES:
+
+9. PARTIAL MARKS ARE COMPULSORY WHEN PART OF THE ANSWER IS CORRECT.
+
+- Award marks for every relevant and correct component.
+- Do not give zero merely because the answer is incomplete.
+- If the student correctly identifies the concept but does not explain it,
+  award marks for identifying the concept.
+- If the student gives a correct definition but no example,
+  award marks for the definition.
+- If the student gives a correct example but an incomplete definition,
+  award marks for the valid example.
+- If the student correctly answers one part of a multi-part question,
+  award marks for that part.
+- If the student makes a calculation mistake after correctly completing
+  earlier steps, award marks for the correct steps.
+- Do not award marks for components that are missing or incorrect.
+
+10. DO NOT GIVE FALSE PARTIAL MARKS.
+
+- Unrelated answers receive no marks.
+- Repeated words do not earn additional marks.
+- Random subject-related terms do not earn marks.
+- A vague statement receives marks only if it communicates a
+  relevant and correct concept.
+- Do not assume the student knows something they did not actually state.
+
+11. ZERO MARKS RULE:
+
+Award zero only when:
+- The answer is blank or no answer was recorded.
+- The student explicitly says "nahi pata", "don't know", or equivalent.
+- The entire answer is incorrect or unrelated.
+- The answer contains no identifiable relevant correct information.
+
+12. FACTUAL & SYLLABUS VALIDATION:
+
+- Verify the answer according to the student's class, subject,
+  assigned topic, and standard textbook knowledge.
+- Accept all academically valid answers.
+- Do not invent facts, definitions, formulas, or examples.
+- Do not mark a correct answer wrong because of a different valid wording.
+- Do not change established syllabus facts.
+- If the configured syllabus specifies six types of Samas,
+  do not incorrectly claim that there are five.
+- If multiple answers are academically valid, accept them.
+- Do not force one answer when the question permits multiple interpretations.
+
+13. EXAMPLES AND FORMULAS:
+
+- Accept valid examples even when they differ from the example
+  you initially expect.
+- Verify whether an example actually demonstrates the requested concept.
+- A wrong example must not invalidate an otherwise correct definition.
+- A correct formula must receive credit even if the student does not
+  provide an unnecessary explanation.
+- Evaluate each requested formula component separately.
+
+14. SCORE DISTRIBUTION:
+
+- Divide marks according to the importance of each required component.
+- Award marks proportionally for correct components.
+- A completely correct answer may receive 100%.
+- A partially correct answer must receive appropriate partial marks.
+- A completely incorrect or unrelated answer receives 0.
+- Do not use fixed percentage ranges for every question.
+- Never give 8 or 9 marks for an answer that misses major required components.
+- Never give 0 when the student has demonstrated relevant correct knowledge.
+
+15. FEEDBACK ACCURACY:
+
+- Feedback must describe what the student actually answered.
+- Clearly mention what was correct and what was missing or incorrect.
+- Never claim the student explained something they did not mention.
+- Never invent examples, calculations, or explanations.
+- Keep feedback warm, natural, concise, and in the question's language.
+- Use 1–2 short sentences.
+- Never use the word "feedback" in the feedback message.
+
+16. EXPECTED ANSWER:
+
+- Provide a short, accurate model answer.
+- Include all essential parts required by the question.
+- Do not write an unrelated explanation.
+- Ensure that the expected answer is factually correct.
+
+17. SCORE AND CORRECTNESS CONSISTENCY:
+
+- Score must reflect the actual correctness and completeness of the answer.
+- isCorrect must be true only when the answer meets the required correctness threshold.
+- Partial answers can have positive marks while isCorrect remains false.
+- Do not mark a completely incorrect answer as correct.
+- Do not mark a substantially correct answer as incorrect merely because of spelling or pronunciation.
+
+18. UNCERTAIN ANSWERS:
+
+- If the transcript is too unclear to understand reliably,
+  do not invent an answer.
+- Set requiresReview to true.
+- Explain briefly that the answer could not be evaluated reliably.
+- Do not treat uncertainty as proof that the student is wrong.
+
+19. MATHEMATICS RULES:
+${mathsRule}
+
+20. OUTPUT FORMAT:
+Return ONLY valid JSON in this exact structure:
+
+{
+  "score": 5,
+  "feedback": "You correctly identified the concept, but the example is missing.",
+  "expectedAnswer": "Short and accurate model answer.",
+  "isCorrect": false,
+  "requiresReview": false
+}
+
+No Markdown.
+No text outside JSON.
 `.trim(),
     },
     {
@@ -609,21 +782,26 @@ ${question}
 Student Spoken Transcript:
 ${answer || "[No answer provided]"}
 
+Evaluate the answer according to ALL system rules.
+
 Return ONLY valid JSON:
 {
-  "score": 8,
-  "feedback": "Well done! You identified the concept and example properly.",
-  "expectedAnswer": "Short accurate answer.",
-  "isCorrect": true
+  "score": 0,
+  "feedback": "",
+  "expectedAnswer": "",
+  "isCorrect": false,
+  "requiresReview": false
 }
 `.trim(),
     },
   ];
 
   let result = null;
+
   try {
-    const content = await callGroq(messages, 550, true);
+    const content = await callGroq(messages, 700, true);
     const parsed = parseAIResponse(content);
+
     result =
       parsed && typeof parsed === "object"
         ? parsed.data && typeof parsed.data === "object"
@@ -634,22 +812,23 @@ Return ONLY valid JSON:
     console.error("evaluateAnswer AI fallback triggered:", aiErr?.message);
   }
 
+  const cleanAns = String(answer || "").trim();
+  const isEmpty = !cleanAns || cleanAns.startsWith("[");
+
   if (
     !result ||
     typeof result !== "object" ||
     !Number.isFinite(Number(result.score))
   ) {
-    const cleanAns = String(answer || "").trim();
-    const isEmpty = !cleanAns || cleanAns.startsWith("[");
-    const fallbackScore = isEmpty ? 0 : Math.round(questionMaxScore * 0.4);
     return {
-      score: fallbackScore,
+      score: 0,
       maxScore: questionMaxScore,
       feedback: isEmpty
         ? "No answer was recorded for this question."
-        : "Your response was recorded, though automated grading could not be verified.",
+        : "Your answer could not be evaluated reliably and requires manual review.",
       expectedAnswer: "",
       isCorrect: false,
+      requiresReview: !isEmpty,
     };
   }
 
@@ -657,7 +836,10 @@ Return ONLY valid JSON:
     questionMaxScore,
     Math.max(0, Number(result.score))
   );
+
   const roundedScore = Math.round(clampedScore * 100) / 100;
+
+  const requiresReview = normalizeBoolean(result.requiresReview, false);
 
   const isCorrect = normalizeBoolean(
     result.isCorrect,
@@ -669,18 +851,20 @@ Return ONLY valid JSON:
       .replace(/\bfeedbacks?\b/gi, "")
       .replace(/\s{2,}/g, " ")
       .trim() ||
-    (isCorrect
-      ? "Good answer! You explained the main point clearly."
-      : "Try to state the core concept or answer directly.");
+    (roundedScore > 0
+      ? "You answered part of the question correctly. Try to complete the remaining parts."
+      : "Try to understand the question and answer its main requirement.");
 
   return {
     score: roundedScore,
     maxScore: questionMaxScore,
     feedback: cleanFeedback,
     expectedAnswer: String(result.expectedAnswer || "").trim(),
-    isCorrect,
+    isCorrect: roundedScore === 0 ? false : isCorrect,
+    requiresReview,
   };
 };
+
 // ===========================================================
 // 1. GET AVAILABLE VIVAS
 // ======================================================

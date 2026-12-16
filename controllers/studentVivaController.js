@@ -456,7 +456,8 @@ Strict Rules:
 14. **MULTI-ITEM TOPIC HANDLING:** When a topic contains multiple words, sentences, examples, or sub-questions, select only ONE item at a time. Include the complete selected item in the generated question.
 15. **NO UNSUPPORTED EXPANSION:** Do not turn a simple identification question into a lengthy explanation, definition, or example-based question unless the admin topic explicitly requests it.
 16. **FACTUAL & CURRICULUM VALIDATION:** Verify subject-specific facts before generating questions. For Hindi Samas, recognize all six commonly taught types: अव्ययीभाव, तत्पुरुष, कर्मधारय, द्वंद्व, द्विगु और बहुव्रीहि. Never generate an incorrect factual statement or assume a different number of categories.
-17. Return ONLY valid JSON.
+17. ADMIN INSTRUCTION, QUESTION VARIETY & DUPLICATE PREVENTION:Follow the exact quantity and selection instructions given by the admin (e.g., "2 at a time" means exactly two items). Choose an appropriate question format according to the assigned topic; do not generate numericals unless requested or clearly required. When multiple questions are generated, use different untested items or learning angles. Check all previously asked questions in the current attempt and never repeat the same question, formula, example, selected pair, or learning objective merely by changing its wording.
+18. Return ONLY valid JSON.
 `.trim(),
     },
     {
@@ -742,7 +743,9 @@ Award zero only when:
 - Do not mark a completely incorrect answer as correct.
 - Do not mark a substantially correct answer as incorrect merely because of spelling or pronunciation.
 
-18. UNCERTAIN ANSWERS:
+18. FAIR COMPONENT-BASED EVALUATION:Evaluate exactly what the question asks. Award proportional partial marks for every relevant and correct part, even when the answer is incomplete. Do not give zero if the student has demonstrated any correct knowledge. Do not award marks for unrelated or incorrect information. Verify subject facts, interpret understandable Hinglish and speech-to-text errors using context, and ensure the score and feedback accurately reflect what the student actually answered. If the transcript is genuinely unclear, flag it for manual review instead of guessing.
+
+19. UNCERTAIN ANSWERS:
 
 - If the transcript is too unclear to understand reliably,
   do not invent an answer.
@@ -750,10 +753,10 @@ Award zero only when:
 - Explain briefly that the answer could not be evaluated reliably.
 - Do not treat uncertainty as proof that the student is wrong.
 
-19. MATHEMATICS RULES:
+20. MATHEMATICS RULES:
 ${mathsRule}
 
-20. OUTPUT FORMAT:
+21. OUTPUT FORMAT:
 Return ONLY valid JSON in this exact structure:
 
 {

@@ -1784,69 +1784,114 @@ exports.submitVivaAnswer = async (req, res) => {
 // ======================================================
 // 3B. UPLOAD PROCTOR SNAPSHOT TO SUPABASE ("assignments")
 // ======================================================
-
 exports.uploadVivaSnapshot = async (req, res) => {
-    try {
-        const studentId = getStudentId(req);
-        const attemptId = Number(req.params.attemptId);
-        const imageBase64 = req.body?.imageBase64 || req.body?.image;
-        const questionNumber = Number(req.body?.questionNumber || 0);
+  const attemptId = Number(req.params.attemptId);
+  const rawStudentId =
+    getStudentId(req) ?? req.body?.studentId ?? req.body?.student_id;
+  const studentId = Number(rawStudentId);
+  const imageBase64 = req.body?.imageBase64 || req.body?.image;
+  const questionNumber = Number(req.body?.questionNumber || 0);
 
-        if (
-            !studentId ||
-            !Number.isInteger(attemptId) ||
-            attemptId <= 0 ||
-            !imageBase64
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "Valid studentId, attemptId, and imageBase64 are required"
-            });
-        }
+  console.log("[SNAPSHOT_REQUEST_RECEIVED]", {
+    attemptId,
+    studentId,
+    questionNumber,
+    hasImage: Boolean(imageBase64),
+    at: new Date().toISOString(),
+  });
 
-        const attemptCheck = await db.query(
-            `SELECT id, viva_id
-             FROM student_viva_attempts
-             WHERE id = $1 AND student_id = $2`,
-            [attemptId, studentId]
-        );
-
-        if (!attemptCheck.rows.length) {
-            return res.status(404).json({
-                success: false,
-                message: "Viva attempt not found"
-            });
-        }
-
-        const uploaded = await uploadSnapshotToAssignmentsBucket({
-            attemptId,
-            studentId,
-            questionNumber,
-            imageBase64
-        });
-
-        await db.query(
-            `INSERT INTO viva_proctor_snapshots
-             (attempt_id, student_id, viva_id, question_number, storage_path, public_url)
-             VALUES ($1, $2, $3, $4, $5, $6)`,
-            [
-                attemptId,
-                studentId,
-                attemptCheck.rows[0].viva_id,
-                questionNumber,
-                uploaded.path,
-                uploaded.url
-            ]
-        );
-
-        return res.status(201).json({
-            success: true,
-            message: "Snapshot uploaded to assignments bucket",
-            snapshot: uploaded
-        });
-    } catch (error) {
-        return sendError(res, error, "Unable to upload proctor snapshot");
+  try {
+    if (
+      !Number.isInteger(studentId) ||
+      studentId <= 0 ||
+      !Number.isInteger(attemptId) ||
+      attemptId <= 0 ||
+      !imageBase64
+    ) {
+      console.warn("[SNAPSHOT_UPLOAD_FAILED]", {
+        stage: "VALIDATION",
+        attemptId,
+        studentId,
+        hasImage: Boolean(imageBase64),
+      });
+      return res.status(400).json({
+        success: false,
+        message: "Valid studentId, attemptId, and imageBase64 are required",
+      });
     }
+
+    const attemptCheck = await db.query(
+      `SELECT id, viva_id
+       FROM student_viva_attempts
+       WHERE id = $1 AND student_id = $2`,
+      [attemptId, studentId]
+    );
+
+    if (!attemptCheck.rows.length) {
+      console.warn("[SNAPSHOT_UPLOAD_FAILED]", {
+        stage: "ATTEMPT_NOT_FOUND",
+        attemptId,
+        studentId,
+      });
+      return res.status(404).json({
+        success: false,
+        message: "Viva attempt not found",
+      });
+    }
+
+    console.log("[ATTEMPT_VALIDATED]", {
+      attemptId,
+      studentId,
+      vivaId: attemptCheck.rows[0].viva_id,
+    });
+
+    const uploaded = await uploadSnapshotToAssignmentsBucket({
+      attemptId,
+      studentId,
+      questionNumber,
+      imageBase64,
+    });
+
+    console.log("[SUPABASE_UPLOAD_SUCCESS]", {
+      attemptId,
+      studentId,
+      path: uploaded?.path,
+    });
+
+    await db.query(
+      `INSERT INTO viva_proctor_snapshots
+       (attempt_id, student_id, viva_id, question_number, storage_path, public_url)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [
+        attemptId,
+        studentId,
+        attemptCheck.rows[0].viva_id,
+        questionNumber,
+        uploaded.path,
+        uploaded.url,
+      ]
+    );
+
+    console.log("[DATABASE_INSERT_SUCCESS]", {
+      attemptId,
+      studentId,
+      questionNumber,
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: "Snapshot uploaded to assignments bucket",
+      snapshot: uploaded,
+    });
+  } catch (error) {
+    console.error("[SNAPSHOT_UPLOAD_FAILED]", {
+      attemptId,
+      studentId,
+      questionNumber,
+      error: error?.message || error,
+    });
+    return sendError(res, error, "Unable to upload proctor snapshot");
+  }
 };
 
 // ======================================================

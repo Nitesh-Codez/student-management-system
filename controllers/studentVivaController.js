@@ -756,7 +756,28 @@ Award zero only when:
 
 18. FAIR COMPONENT-BASED EVALUATION:Evaluate exactly what the question asks. Award proportional partial marks for every relevant and correct part, even when the answer is incomplete. Do not give zero if the student has demonstrated any correct knowledge. Do not award marks for unrelated or incorrect information. Verify subject facts, interpret understandable Hinglish and speech-to-text errors using context, and ensure the score and feedback accurately reflect what the student actually answered. If the transcript is genuinely unclear, flag it for manual review instead of guessing.
 
-19. UNCERTAIN ANSWERS:
+
+19. GENERAL SUBJECT EVALUATION RULES:
+
+- Accept correct answers even with minor spelling,
+  pronunciation, grammatical, or speech-to-text errors.
+- Understand the student's intended meaning using context.
+- Accept valid alternative terms, names, definitions,
+  formulas, and equivalent answers.
+- For questions containing multiple parts, evaluate
+  each part independently and award proportional marks.
+- Award partial marks for partially correct answers.
+- Do not give zero when meaningful correct knowledge
+  is demonstrated.
+- Never award marks for incorrect or unrelated information.
+- Do not confuse similar-sounding but different answers.
+- Verify factual accuracy according to the subject
+  and academic syllabus.
+- If the answer is genuinely ambiguous, set
+  requiresReview to true instead of guessing.
+- Ensure marks, isCorrect, and feedback remain consistent.
+
+20. UNCERTAIN ANSWERS:
 
 - If the transcript is too unclear to understand reliably,
   do not invent an answer.
@@ -764,10 +785,10 @@ Award zero only when:
 - Explain briefly that the answer could not be evaluated reliably.
 - Do not treat uncertainty as proof that the student is wrong.
 
-20. MATHEMATICS RULES:
+21. MATHEMATICS RULES:
 ${mathsRule}
 
-21. OUTPUT FORMAT:
+22. OUTPUT FORMAT:
 Return ONLY valid JSON in this exact structure:
 
 {

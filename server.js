@@ -71,87 +71,55 @@ app.use("/api/student/viva", studentVivaRoutes);
 app.use("/api/admin-forms", adminFormsRoutes);
 
 
-// ==================== TTS ROUTE (FOR AVATAR LIP-SYNC) ====================
+const { MsEdgeTTS, OUTPUT_FORMAT } = require("msedge-tts");
+
+// ==================== FREE TTS ROUTE (NO API KEY NEEDED) ====================
 app.post("/api/tts", async (req, res) => {
   try {
     const text = String(req.body?.text || "").trim();
-    const language = String(req.body?.language || "en-IN");
+    const preferHindi = Boolean(req.body?.preferHindi);
+    const gender = String(req.body?.assistant?.gender || "male").toLowerCase();
 
     if (!text) {
-      return res.status(400).json({
-        success: false,
-        message: "Text is required",
-      });
+      return res.status(400).json({ success: false, message: "Text is required" });
     }
 
-    if (text.length > 4096) {
-      return res.status(400).json({
-        success: false,
-        message: "Text is too long",
-      });
-    }
+    // Free Indian Neural Voices
+    const voice = preferHindi
+      ? gender === "female"
+        ? "hi-IN-SwaraNeural"
+        : "hi-IN-MadhurNeural"
+      : gender === "female"
+      ? "en-IN-NeerjaNeural"
+      : "en-IN-PrabhatNeural";
 
-    const apiKey = (process.env.OPENAI_API_KEY || "").trim();
+    const tts = new MsEdgeTTS();
+    await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
 
-    if (!apiKey) {
-      return res.status(500).json({
-        success: false,
-        message: "OPENAI_API_KEY is missing",
-      });
-    }
+    const { audioStream } = tts.toStream(text);
+    const chunks = [];
 
-    const instructions = language.startsWith("hi")
-      ? "Speak clearly and naturally in Hindi. Use a friendly, professional teacher-like tone."
-      : "Speak clearly and naturally in English. Use a friendly, professional teacher-like tone.";
-
-    const response = await fetch(
-      "https://api.openai.com/v1/audio/speech",
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: "gpt-4o-mini-tts",
-          voice: "marin",
-          input: text,
-          instructions,
-          response_format: "mp3",
-        }),
+    audioStream.on("data", (chunk) => chunks.push(chunk));
+    audioStream.on("end", () => {
+      const audioBuffer = Buffer.concat(chunks);
+      res.setHeader("Content-Type", "audio/mpeg");
+      res.setHeader("Content-Length", audioBuffer.length);
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(200).send(audioBuffer);
+    });
+    audioStream.on("error", (err) => {
+      console.error("Edge TTS stream error:", err);
+      if (!res.headersSent) {
+        return res.status(500).json({ success: false, message: "TTS failed" });
       }
-    );
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error("OpenAI TTS API Error:", response.status, errorText);
-
-      return res.status(502).json({
-        success: false,
-        message: "OpenAI TTS generation failed",
-      });
-    }
-
-    const audioBuffer = Buffer.from(
-      await response.arrayBuffer()
-    );
-
-    res.setHeader("Content-Type", "audio/mpeg");
-    res.setHeader("Content-Length", audioBuffer.length);
-    res.setHeader("Cache-Control", "no-store");
-
-    return res.status(200).send(audioBuffer);
-
+    });
   } catch (err) {
     console.error("TTS route error:", err);
-
-    return res.status(500).json({
-      success: false,
-      message: "TTS generation failed",
-    });
+    if (!res.headersSent) {
+      return res.status(500).json({ success: false, message: "TTS generation failed" });
+    }
   }
 });
-
 // ==================== STATIC FILES ====================
 app.use("/uploads", express.static(path.join(__dirname, "uploads")));
 app.use(

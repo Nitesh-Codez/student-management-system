@@ -554,6 +554,23 @@ const isMathsSubject = (viva) => {
   );
 };
 
+const isSstSubject = (viva) => {
+  const subj = String(viva?.subject || "").toLowerCase();
+  const title = String(viva?.title || "").toLowerCase();
+  const combined = `${subj} ${title}`;
+
+  return (
+    combined.includes("sst") ||
+    combined.includes("social") ||
+    combined.includes("history") ||
+    combined.includes("geography") ||
+    combined.includes("civics") ||
+    combined.includes("political") ||
+    combined.includes("economics") ||
+    combined.includes("सामाजिक")
+  );
+};
+
 const normalizeBoolean = (val, fallback = false) => {
   if (typeof val === "boolean") return val;
   if (typeof val === "number") return val > 0;
@@ -568,6 +585,60 @@ const normalizeBoolean = (val, fallback = false) => {
   return fallback;
 };
 
+const normalizeSpokenTranscriptForEval = (rawText) => {
+  const cleaned = String(rawText || "")
+    .replace(/\bmoney\s+in\s+muscle\s+power\b/gi, "money and muscle power")
+    .replace(/\bwoman\s+got\s+the\s+jobs\s+for\s+journalist\b/gi, "women got jobs as journalists")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!cleaned) return "";
+
+  // Collapse immediate repeated words/bigrams only (e.g., "very very" -> "very")
+  const tokens = cleaned.split(" ");
+  const deduped = [];
+  for (const tok of tokens) {
+    const prev = deduped[deduped.length - 1];
+    const prev2 = deduped[deduped.length - 2];
+    if (prev && prev.toLowerCase() === tok.toLowerCase()) continue;
+    if (
+      prev2 &&
+      deduped.length >= 2 &&
+      prev2.toLowerCase() === tok.toLowerCase() &&
+      prev &&
+      prev.toLowerCase() === deduped[deduped.length - 3]?.toLowerCase()
+    ) {
+      continue;
+    }
+    deduped.push(tok);
+  }
+  return deduped.join(" ");
+};
+
+const extractJsonObjectSafe = (parsed) => {
+  if (!parsed) return null;
+  if (typeof parsed === "object" && !Array.isArray(parsed)) {
+    return parsed.data && typeof parsed.data === "object" ? parsed.data : parsed;
+  }
+  if (typeof parsed === "string") {
+    const stripped = parsed
+      .replace(/^```json\s*/i, "")
+      .replace(/^```\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+    const start = stripped.indexOf("{");
+    const end = stripped.lastIndexOf("}");
+    if (start !== -1 && end !== -1 && end > start) {
+      try {
+        return JSON.parse(stripped.slice(start, end + 1));
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+};
+
 const evaluateAnswer = async (question, answer, viva) => {
   const rawMax =
     typeof getQuestionMaxScore === "function"
@@ -578,6 +649,7 @@ const evaluateAnswer = async (question, answer, viva) => {
     Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 10;
 
   const mathsMode = isMathsSubject(viva);
+  const sstMode = isSstSubject(viva);
 
   const mathsRule = mathsMode
     ? `
@@ -602,6 +674,18 @@ MATHEMATICS & SPOKEN MATH RULES:
 - If the final answer is correct but the question explicitly requires steps, do not automatically award full marks.
 `
     : "";
+
+  const sstRule = sstMode
+    ? `
+SOCIAL SCIENCE (SST - HISTORY, CIVICS, GEOGRAPHY, ECONOMICS) RULES:
+- Evaluate against standard NCERT / school-level SST concepts for the student's class.
+- Recognize valid syllabus terms and spoken variants (e.g., "dynastic succession", "money and muscle power", "defection", "BRO" / "Border Roads Organisation", "print culture", "vernacular press", "social reform").
+- When a question asks for a challenge, cause, feature, or impact and the student names a real syllabus concept from that topic (even if not framed around the exact sub-angle), award proportional partial credit rather than 0, and note the missing sub-angle in feedback.
+- Distinguish genuine conceptual errors (e.g., wrong date, opposite fact) from incomplete oral phrasing or STT glitches.
+`
+    : "";
+
+  const normalizedAnswer = normalizeSpokenTranscriptForEval(answer);
 
   const messages = [
     {
@@ -635,6 +719,7 @@ Examples:
 - "वीभत्स रस", "हास्य रस", "रौद्र रस", "भयानक रस",
   "वीर रस", "अद्भुत रस", "शांत रस", "वात्सल्य रस",
   "भक्ति रस" are valid Hindi Rasa terms.
+- "money in muscle power" = money and muscle power.
 
 4. NEVER penalize spelling, pronunciation, punctuation, or missing mathematical
 symbols when the intended answer is clearly correct.
@@ -724,10 +809,10 @@ Award zero only when:
 - Award marks proportionally for correct components.
 - A completely correct answer may receive 100%.
 - A partially correct answer must receive appropriate partial marks.
-- A completely incorrect or unrelated answer receives 0.
+- A completely incorrect, blank, or unrelated answer receives 0.
 - Do not use fixed percentage ranges for every question.
 - Never give 8 or 9 marks for an answer that misses major required components.
-- Never give 0 when the student has demonstrated relevant correct knowledge.
+- Never give 0 when the student has demonstrated relevant, syllabus-accurate knowledge (unless completely off-topic or unintelligible).
 
 15. FEEDBACK ACCURACY:
 
@@ -754,8 +839,7 @@ Award zero only when:
 - Do not mark a completely incorrect answer as correct.
 - Do not mark a substantially correct answer as incorrect merely because of spelling or pronunciation.
 
-18. FAIR COMPONENT-BASED EVALUATION:Evaluate exactly what the question asks. Award proportional partial marks for every relevant and correct part, even when the answer is incomplete. Do not give zero if the student has demonstrated any correct knowledge. Do not award marks for unrelated or incorrect information. Verify subject facts, interpret understandable Hinglish and speech-to-text errors using context, and ensure the score and feedback accurately reflect what the student actually answered. If the transcript is genuinely unclear, flag it for manual review instead of guessing.
-
+18. FAIR COMPONENT-BASED EVALUATION: Evaluate exactly what the question asks. Award proportional partial marks for every relevant and correct part, even when the answer is incomplete. Do not give zero if the student has demonstrated any correct knowledge. Do not award marks for unrelated or incorrect information. Verify subject facts, interpret understandable Hinglish and speech-to-text errors using context, and ensure the score and feedback accurately reflect what the student actually answered. If the transcript is genuinely unclear, flag it for manual review instead of guessing.
 
 19. GENERAL SUBJECT EVALUATION RULES:
 
@@ -788,7 +872,10 @@ Award zero only when:
 21. MATHEMATICS RULES:
 ${mathsRule}
 
-22. OUTPUT FORMAT:
+22. SOCIAL SCIENCE (SST) RULES:
+${sstRule}
+
+23. OUTPUT FORMAT:
 Return ONLY valid JSON in this exact structure:
 
 {
@@ -814,8 +901,8 @@ Maximum Marks: ${questionMaxScore}
 Question:
 ${question}
 
-Student Spoken Transcript:
-${answer || "[No answer provided]"}
+Student Spoken Transcript (Normalized):
+${normalizedAnswer || "[No answer provided]"}
 
 Evaluate the answer according to ALL system rules.
 
@@ -834,20 +921,14 @@ Return ONLY valid JSON:
   let result = null;
 
   try {
-    const content = await callGroq(messages, 700, true);
+    const content = await callGroq(messages, 900, true);
     const parsed = parseAIResponse(content);
-
-    result =
-      parsed && typeof parsed === "object"
-        ? parsed.data && typeof parsed.data === "object"
-          ? parsed.data
-          : parsed
-        : null;
+    result = extractJsonObjectSafe(parsed) || extractJsonObjectSafe(content);
   } catch (aiErr) {
     console.error("evaluateAnswer AI fallback triggered:", aiErr?.message);
   }
 
-  const cleanAns = String(answer || "").trim();
+  const cleanAns = String(normalizedAnswer || answer || "").trim();
   const isEmpty = !cleanAns || cleanAns.startsWith("[");
 
   if (
@@ -899,7 +980,6 @@ Return ONLY valid JSON:
     requiresReview,
   };
 };
-
 // ===========================================================
 // 1. GET AVAILABLE VIVAS
 // ======================================================

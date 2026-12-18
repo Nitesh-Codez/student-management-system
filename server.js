@@ -70,31 +70,85 @@ app.use("/api/admin/viva", adminVivaRoutes);
 app.use("/api/student/viva", studentVivaRoutes);
 app.use("/api/admin-forms", adminFormsRoutes);
 
+
 // ==================== TTS ROUTE (FOR AVATAR LIP-SYNC) ====================
 app.post("/api/tts", async (req, res) => {
   try {
     const text = String(req.body?.text || "").trim();
+    const language = String(req.body?.language || "en-IN");
+
     if (!text) {
-      return res
-        .status(400)
-        .json({ success: false, message: "Text is required" });
+      return res.status(400).json({
+        success: false,
+        message: "Text is required",
+      });
     }
 
-    // Jab aap TTS service/API connect karein, tab yahan audio/mpeg Buffer return karein:
-    // const mp3Buffer = await synthesizeSpeechToMp3(text);
-    // res.setHeader("Content-Type", "audio/mpeg");
-    // res.setHeader("Cache-Control", "no-store");
-    // return res.status(200).send(mp3Buffer);
+    if (text.length > 4096) {
+      return res.status(400).json({
+        success: false,
+        message: "Text is too long",
+      });
+    }
 
-    return res.status(501).json({
-      success: false,
-      message: "TTS provider abhi connect nahi hua hai",
-    });
+    const apiKey = (process.env.OPENAI_API_KEY || "").trim();
+
+    if (!apiKey) {
+      return res.status(500).json({
+        success: false,
+        message: "OPENAI_API_KEY is missing",
+      });
+    }
+
+    const instructions = language.startsWith("hi")
+      ? "Speak clearly and naturally in Hindi. Use a friendly, professional teacher-like tone."
+      : "Speak clearly and naturally in English. Use a friendly, professional teacher-like tone.";
+
+    const response = await fetch(
+      "https://api.openai.com/v1/audio/speech",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "gpt-4o-mini-tts",
+          voice: "marin",
+          input: text,
+          instructions,
+          response_format: "mp3",
+        }),
+      }
+    );
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.error("OpenAI TTS API Error:", response.status, errorText);
+
+      return res.status(502).json({
+        success: false,
+        message: "OpenAI TTS generation failed",
+      });
+    }
+
+    const audioBuffer = Buffer.from(
+      await response.arrayBuffer()
+    );
+
+    res.setHeader("Content-Type", "audio/mpeg");
+    res.setHeader("Content-Length", audioBuffer.length);
+    res.setHeader("Cache-Control", "no-store");
+
+    return res.status(200).send(audioBuffer);
+
   } catch (err) {
     console.error("TTS route error:", err);
-    return res
-      .status(500)
-      .json({ success: false, message: "TTS generation failed" });
+
+    return res.status(500).json({
+      success: false,
+      message: "TTS generation failed",
+    });
   }
 });
 

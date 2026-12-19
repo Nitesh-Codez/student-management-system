@@ -1172,7 +1172,7 @@ exports.startViva = async (req, res) => {
 
       return res.status(403).json({
         success: false,
-        message: "Viva attempt limit reached",
+        message: "You have no another chance Your viva Already done",
       });
     }
 

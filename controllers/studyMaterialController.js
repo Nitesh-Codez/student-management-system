@@ -340,6 +340,33 @@ async function addStudyVideo(req, res) {
     });
   }
 }
+// ================= FETCH STUDY VIDEOS =================
+
+async function getStudyVideosByClass(req, res) {
+  try {
+    const { rows } = await db.query(
+      `SELECT *
+       FROM study_material
+       WHERE class_name = $1
+       AND video_url IS NOT NULL
+       ORDER BY uploaded_at DESC`,
+      [req.params.className]
+    );
+
+    res.json({
+      success: true,
+      videos: rows
+    });
+
+  } catch (err) {
+    console.error("FETCH VIDEO ERROR:", err);
+
+    res.status(500).json({
+      success: false,
+      message: err.message
+    });
+  }
+}
 module.exports = {
   uploadStudyMaterial,
   getMaterialByClass,

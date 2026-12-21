@@ -303,9 +303,75 @@ async function editStudyMaterial(req, res) {
   }
 }
 
+
+// ================= ADD STUDY VIDEO =================
+
+async function addStudyVideo(req, res) {
+  try {
+    const { title, class_name, subject, video_url } = req.body;
+
+    if (!title || !class_name || !subject || !video_url) {
+      return res.status(400).json({
+        success: false,
+        message: "All fields are required"
+      });
+    }
+
+    const { rows } = await db.query(
+      `INSERT INTO study_videos
+       (title, class_name, subject, video_url)
+       VALUES ($1, $2, $3, $4)
+       RETURNING *`,
+      [title, class_name, subject, video_url]
+    );
+
+    res.status(201).json({
+      success: true,
+      message: "Video added successfully",
+      video: rows[0]
+    });
+
+  } catch (err) {
+    console.error("ADD VIDEO ERROR:", err);
+
+    res.status(500).json({
+      success: false,
+      message: err.message
+    });
+  }
+}
+
+// ================= FETCH STUDY VIDEOS =================
+
+async function getStudyVideosByClass(req, res) {
+  try {
+    const { rows } = await db.query(
+      `SELECT *
+       FROM study_videos
+       WHERE class_name = $1
+       ORDER BY uploaded_at DESC`,
+      [req.params.className]
+    );
+
+    res.json({
+      success: true,
+      videos: rows
+    });
+
+  } catch (err) {
+    console.error("FETCH VIDEO ERROR:", err);
+
+    res.status(500).json({
+      success: false,
+      message: err.message
+    });
+  }
+}
 module.exports = {
   uploadStudyMaterial,
   getMaterialByClass,
   deleteMaterial,
   editStudyMaterial,
+  addStudyVideo,
+  getStudyVideosByClass
 };

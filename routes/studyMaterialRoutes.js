@@ -4,7 +4,9 @@ const {
   uploadStudyMaterial,
   getMaterialByClass,
   deleteMaterial,
-editStudyMaterial
+editStudyMaterial,
+addStudyVideo,
+getStudyVideosByClass
 } = require("../controllers/studyMaterialController");
 
 //Middlewares
@@ -25,5 +27,11 @@ router.put(
   upload.single("file"),
   editStudyMaterial
 );
+
+// Admin - Add Video
+router.post("/video", addStudyVideo);
+
+// Student - Get Videos By Class
+router.get("/videos/:className", getStudyVideosByClass);
 
 module.exports = router;

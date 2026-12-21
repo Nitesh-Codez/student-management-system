@@ -318,7 +318,7 @@ async function addStudyVideo(req, res) {
     }
 
     const { rows } = await db.query(
-      `INSERT INTO study_videos
+      `INSERT INTO study_material
        (title, class_name, subject, video_url)
        VALUES ($1, $2, $3, $4)
        RETURNING *`,
@@ -333,33 +333,6 @@ async function addStudyVideo(req, res) {
 
   } catch (err) {
     console.error("ADD VIDEO ERROR:", err);
-
-    res.status(500).json({
-      success: false,
-      message: err.message
-    });
-  }
-}
-
-// ================= FETCH STUDY VIDEOS =================
-
-async function getStudyVideosByClass(req, res) {
-  try {
-    const { rows } = await db.query(
-      `SELECT *
-       FROM study_videos
-       WHERE class_name = $1
-       ORDER BY uploaded_at DESC`,
-      [req.params.className]
-    );
-
-    res.json({
-      success: true,
-      videos: rows
-    });
-
-  } catch (err) {
-    console.error("FETCH VIDEO ERROR:", err);
 
     res.status(500).json({
       success: false,

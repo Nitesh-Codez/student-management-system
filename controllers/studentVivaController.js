@@ -981,8 +981,8 @@ Return ONLY valid JSON:
   };
 };
 // ===========================================================
-// GET AVAILABLE VIVAS (CLASS-SPECIFIC + ALL CLASSES)
-// ===========================================================
+// 1. GET AVAILABLE VIVAS
+// ======================================================
 
 exports.getAvailableVivas = async (req, res) => {
   try {
@@ -1005,8 +1005,7 @@ exports.getAvailableVivas = async (req, res) => {
     }
 
     const result = await db.query(
-      `
-      SELECT
+      `SELECT
           v.*,
           COALESCE(
               ARRAY_AGG(DISTINCT t.topic_name)
@@ -1018,27 +1017,21 @@ exports.getAvailableVivas = async (req, res) => {
               WHEN CURRENT_DATE > v.end_date THEN 'Expired'
               ELSE 'Available'
           END AS availability_status
-      FROM admin_vivas v
-      LEFT JOIN admin_viva_topics t
+       FROM admin_vivas v
+       LEFT JOIN admin_viva_topics t
           ON t.viva_id = v.id
-      WHERE
-          (
-              LOWER(TRIM(v.class_name)) = LOWER(TRIM($1))
-              OR LOWER(TRIM(v.class_name)) = 'all'
-          )
-          AND LOWER(TRIM(v.status)) = 'active'
-          AND v.end_date >= CURRENT_DATE
-      GROUP BY v.id
-      ORDER BY v.start_date ASC
-      `,
+       WHERE LOWER(TRIM(v.class_name)) = LOWER(TRIM($1))
+         AND LOWER(TRIM(v.status)) = 'active'
+         AND v.end_date >= CURRENT_DATE
+       GROUP BY v.id
+       ORDER BY v.start_date ASC`,
       [className]
     );
 
     const vivasWithMarks = result.rows.map((row) => ({
       ...row,
       question_max_score: DEFAULT_MAX_SCORE,
-      total_max_score:
-        DEFAULT_MAX_SCORE * (Number(row.total_questions) || 0),
+      total_max_score: DEFAULT_MAX_SCORE * (Number(row.total_questions) || 0),
     }));
 
     return res.json({
@@ -1048,11 +1041,11 @@ exports.getAvailableVivas = async (req, res) => {
       total: vivasWithMarks.length,
       vivas: vivasWithMarks,
     });
-
   } catch (error) {
     return sendError(res, error, "Unable to fetch available vivas");
   }
 };
+
 // ======================================================
 // 2. START VIVA
 // ======================================================

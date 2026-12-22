@@ -1472,6 +1472,7 @@ exports.getNextQuestion = async (req, res) => {
 // 1. GET AVAILABLE VIVAS
 // ======================================================
 
+
 exports.getAvailableVivas = async (req, res) => {
     try {
         const studentId = getStudentId(req);
@@ -1508,7 +1509,11 @@ exports.getAvailableVivas = async (req, res) => {
              FROM admin_vivas v
              LEFT JOIN admin_viva_topics t
                 ON t.viva_id = v.id
-             WHERE LOWER(TRIM(v.class_name)) = LOWER(TRIM($1))
+             WHERE EXISTS (
+                SELECT 1
+                FROM unnest(string_to_array(v.class_name, ',')) AS allowed_class
+                WHERE LOWER(TRIM(allowed_class)) = LOWER(TRIM($1))
+             )
                AND LOWER(TRIM(v.status)) = 'active'
                AND v.end_date >= CURRENT_DATE
              GROUP BY v.id
@@ -1534,6 +1539,7 @@ exports.getAvailableVivas = async (req, res) => {
         return sendError(res, error, "Unable to fetch available vivas");
     }
 };
+
 
 // ======================================================
 // 2. START VIVA
@@ -1598,7 +1604,11 @@ exports.startViva = async (req, res) => {
             `SELECT *
              FROM admin_vivas
              WHERE id = $1
-               AND LOWER(TRIM(class_name)) = LOWER(TRIM($2))
+               AND EXISTS (
+                    SELECT 1
+                    FROM unnest(string_to_array(class_name, ',')) AS allowed_class
+                    WHERE LOWER(TRIM(allowed_class)) = LOWER(TRIM($2))
+               )
                AND LOWER(TRIM(status)) = 'active'
                AND CURRENT_DATE BETWEEN start_date AND end_date`,
             [vivaId, className]
@@ -1635,7 +1645,11 @@ exports.startViva = async (req, res) => {
             `SELECT *
              FROM admin_vivas
              WHERE id = $1
-               AND LOWER(TRIM(class_name)) = LOWER(TRIM($2))
+               AND EXISTS (
+                    SELECT 1
+                    FROM unnest(string_to_array(class_name, ',')) AS allowed_class
+                    WHERE LOWER(TRIM(allowed_class)) = LOWER(TRIM($2))
+               )
                AND LOWER(TRIM(status)) = 'active'
                AND CURRENT_DATE BETWEEN start_date AND end_date
              FOR UPDATE`,
@@ -1719,6 +1733,7 @@ exports.startViva = async (req, res) => {
         if (client) client.release();
     }
 };
+
 
 // ======================================================
 // 3. SUBMIT ANSWER AND EVALUATE

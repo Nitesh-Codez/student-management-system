@@ -861,6 +861,7 @@ Award zero only when:
   requiresReview to true instead of guessing.
 - Ensure marks, isCorrect, and feedback remain consistent.
 
+
 20. UNCERTAIN ANSWERS:
 
 - If the transcript is too unclear to understand reliably,
@@ -869,13 +870,28 @@ Award zero only when:
 - Explain briefly that the answer could not be evaluated reliably.
 - Do not treat uncertainty as proof that the student is wrong.
 
-21. MATHEMATICS RULES:
+21. VOCABULARY EVALUATION RULES:
+
+- Accept correct meanings in Hindi, English, and Hinglish.
+- Accept Roman Hindi spelling variations.
+- Never require English-only answers for meaning questions.
+- Evaluate meaning, not language or exact wording.
+- Correct translations must receive full marks.
+
+Examples:
+Diligence = Mehnat / Mehanati / Hard work
+Greedy = Lalchi
+Luminous = Chamkila
+Benevolent = Dayalu
+Enormous = Bahut bada
+
+22. MATHEMATICS RULES:
 ${mathsRule}
 
-22. SOCIAL SCIENCE (SST) RULES:
+23. SOCIAL SCIENCE (SST) RULES:
 ${sstRule}
 
-23. OUTPUT FORMAT:
+24. OUTPUT FORMAT:
 Return ONLY valid JSON in this exact structure:
 
 {

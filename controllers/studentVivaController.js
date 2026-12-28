@@ -306,6 +306,87 @@ const getAttemptHistory = async (attemptId) => {
 };
 
 // ======================================================
+// GENERIC PICTURE-URL PARSER (NO HARDCODED BANK)
+// ======================================================
+const extractDirectImageUrl = (rawUrl = "") => {
+  const clean = String(rawUrl || "").trim().replace(/[.,;]+$/, "");
+  if (!clean) return "";
+
+  try {
+    const parsed = new URL(clean);
+    const mediaParam = parsed.searchParams.get("mediaurl");
+    if (mediaParam && /^https?:\/\//i.test(mediaParam)) {
+      return decodeURIComponent(mediaParam);
+    }
+    return parsed.toString();
+  } catch {
+    return /^https?:\/\//i.test(clean) ? clean : "";
+  }
+};
+
+const parseTopicPicturePairs = (topicText = "") => {
+  const raw = String(topicText || "");
+  const urlRegex = /https?:\/\/[^\s"'<>]+/gi;
+  const pairs = [];
+  let lastIndex = 0;
+  let match;
+
+  while ((match = urlRegex.exec(raw)) !== null) {
+    const prefix = raw.slice(lastIndex, match.index);
+    const labelPart = prefix.split(/[:\n]/).pop() || "";
+    const answer = labelPart
+      .replace(/^[.\-\s]+|[.\-\s]+$/g, "")
+      .replace(/^(?:show picture|image|photo|picture)\s*(?:of)?\s*/i, "")
+      .trim();
+
+    const directUrl = extractDirectImageUrl(match[0]);
+    if (answer && directUrl) {
+      pairs.push({
+        answer,
+        rawUrl: match[0],
+        imageUrl: directUrl,
+      });
+    }
+    lastIndex = urlRegex.lastIndex;
+  }
+
+  return pairs;
+};
+
+const extractTopicListItems = (topicText = "") => {
+  const raw = String(topicText || "").trim();
+  if (!raw) return [];
+
+  const stripped = raw
+    .replace(/ask meaning of any one randomly\s*1 at a time/gi, "")
+    .replace(/give hindi and ask waht we say in english/gi, "")
+    .replace(/give hindi and ask what we say in english/gi, "")
+    .replace(/display .*?seconds\.?/gi, "")
+    .replace(/students must .*?seconds\.?/gi, "")
+    .replace(/within \d+ seconds/gi, "")
+    .replace(/\(.*?$/g, "")
+    .trim();
+
+  if (!stripped) return [];
+
+  return stripped
+    .split(/\.{2,}|\n|,|\||;|\s+\/\s+/)
+    .map((s) => s.replace(/^[.\-\s]+|[.\-\s]+$/g, "").trim())
+    .filter((s) => s.length >= 2 && s.length <= 80);
+};
+
+const isAdminUiInstructionTopic = (topicText = "") => {
+  const lower = String(topicText || "").toLowerCase();
+  return (
+    (lower.includes("speed test") ||
+      lower.includes("display incomplete") ||
+      lower.includes("within 10 seconds") ||
+      lower.includes("within 20 seconds")) &&
+    !lower.includes("?")
+  );
+};
+
+// ======================================================
 // GENERATE AI QUESTION (WITH RETRY + NON-REPEATING FALLBACK)
 // ======================================================
 const isHindiSubjectOrTopic = (viva, topicText = "") => {
@@ -330,6 +411,35 @@ const buildFallbackQuestion = (
 ) => {
   const cleanTopic = String(topic || "General Topic").trim();
   const isHindi = isHindiSubjectOrTopic(viva, cleanTopic);
+
+  const picturePairs = parseTopicPicturePairs(cleanTopic);
+  if (picturePairs.length > 0) {
+    const picked = picturePairs[index % picturePairs.length];
+    return isHindi
+      ? "इस तस्वीर को ध्यान से देखिए। इसे अंग्रेज़ी में क्या कहते हैं?"
+      : "Look at this picture. What do you call this in English?";
+  }
+
+  const listItems = extractTopicListItems(cleanTopic);
+  if (listItems.length > 1) {
+    const pickedItem =
+      listItems.find(
+        (it) =>
+          !previousQuestions.some((p) => p.toLowerCase().includes(it.toLowerCase()))
+      ) || listItems[index % listItems.length];
+
+    if (/meaning|english|hindi/i.test(cleanTopic)) {
+      return isHindi
+        ? `"${pickedItem}" को अंग्रेज़ी में क्या कहते हैं?`
+        : `What is the English word for "${pickedItem}"?`;
+    }
+  }
+
+  if (isAdminUiInstructionTopic(cleanTopic)) {
+    return isHindi
+      ? "रिक्त स्थान में सही प्रीपोज़िशन भरिए: The books are ___ the table. (in / on / under)"
+      : "Fill in the blank with the correct preposition: The books are ___ the table. (in / on / under)";
+  }
 
   const candidates = isHindi
     ? [
@@ -388,7 +498,6 @@ const generateQuestion = async (viva, topics, history = []) => {
     }
   });
 
-  // Pehle un topics ko pick karein jo abhi tak 0 baar pooche gaye hain (sab topics cover hon)
   const unaskedTopics = cleanTopics.filter(
     (topic) => (topicCounts[topic] || 0) === 0
   );
@@ -412,6 +521,39 @@ const generateQuestion = async (viva, topics, history = []) => {
   const timesAsked = topicCounts[selectedTopic] || 0;
 
   const hindiMode = isHindiSubjectOrTopic(viva, selectedTopic);
+
+  // Dynamic picture URL pair handling (1 at a time, zero hardcoded bank)
+  const picturePairs = parseTopicPicturePairs(selectedTopic);
+  if (picturePairs.length > 0) {
+    const usedAnswers = new Set(
+      safeHistory
+        .map((h) => String(h?.expected_answer || "").trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const unused = picturePairs.filter(
+      (p) => !usedAnswers.has(p.answer.toLowerCase())
+    );
+    const chosen = (unused.length > 0 ? unused : picturePairs)[
+      Math.floor(Math.random() * (unused.length > 0 ? unused : picturePairs).length)
+    ];
+
+    const questionText = hindiMode
+      ? "इस तस्वीर को ध्यान से देखिए। इसे अंग्रेज़ी में क्या कहते हैं?"
+      : "Look at this picture. What do you call this in English?";
+
+    return {
+      topic: selectedTopic,
+      question: questionText,
+      imageUrl: chosen.imageUrl,
+      expectedAnswer: chosen.answer,
+      media: {
+        type: "image",
+        imageUrl: chosen.imageUrl,
+        alt: "Identify this in English",
+      },
+    };
+  }
+
   const languageRule = hindiMode
     ? "LANGUAGE RULE: Write the question cleanly in Hindi (Devanagari script) because this viva/topic is Hindi."
     : "LANGUAGE RULE: Write the question strictly in clear, natural English. Do NOT use Hindi, Hinglish, or French words.";
@@ -429,6 +571,15 @@ const generateQuestion = async (viva, topics, history = []) => {
     previousQuestions.map((q) => q.trim().toLowerCase())
   );
 
+  const listItems = extractTopicListItems(selectedTopic);
+  const pickedListItem =
+    listItems.length > 1
+      ? listItems.find(
+          (it) =>
+            !previousQuestions.some((p) => p.toLowerCase().includes(it.toLowerCase()))
+        ) || listItems[Math.floor(Math.random() * listItems.length)]
+      : "";
+
   const messages = [
     {
       role: "system",
@@ -444,30 +595,22 @@ Strict Rules:
 2. NEVER repeat any previously asked question; if a topic is asked a second time, change the example, number, or angle.
 3. SELF-CONTAINED & LOGICAL RULE: NEVER refer to "this bag", "given sentences", "following options", or "above figure" unless you include those exact numbers, contents, sentences, or values inside the question itself.
 4. COMPLETE QUESTION POLISH RULE: On the first time a topic is asked, if it is already a complete question or math problem, keep its exact meaning and numbers intact and polish only its wording so it sounds natural in a viva.
-5. ADMIN INSTRUCTION RULE: Follow helpful admin notes as instructions, not question content. Perform examiner-assigned actions yourself without exposing raw notes or asking students to perform those actions.
+5. ADMIN INSTRUCTION RULE: Convert raw UI/timer/admin instructions (like "Display incomplete sentences...", "within 10 seconds", "Ask meaning of any one randomly 1 at a time") into a REAL spoken question. NEVER paste raw admin instructions or long word lists into the question.
 6. Do NOT invent fake options or non-existent grammar/subject categories.
-7. ONE ITEM RULE: Ask ONE clear question at a time. If a topic contains multiple items, sentences, examples, or sub-questions, select only ONE item randomly and include its complete required content.
+7. ONE ITEM RULE: Ask ONE clear question at a time. If a topic contains multiple items, sentences, examples, or sub-questions, select ONLY ONE item randomly and include ONLY that single item.
 8. Keep math equations, exponents, and Hindi/English text clean and readable. NEVER use ^ or LaTeX dollar signs ($); always use proper Unicode superscripts and subscripts (such as x², x³, x₁, y₂, H₂O).
 9. Do NOT reveal or hint at the answer inside the question.
 10. Keep the question concise and natural to speak aloud in a viva.
 11. STORY RULE: If a topic requires a story, AI examiner must narrate a short story in 4–5 simple sentences, followed by exactly ONE relevant question about its content or moral. Never ask the student to narrate the story or reveal the answer.
 12. **FILL-UP & REARRANGEMENT:** Generate actual fill-in-the-blank questions and genuinely shuffled words for rearrangement. Never ask students to create questions themselves or provide already arranged sentences.
 13. **VALIDATION RULE:** Before returning JSON, ensure the question is topic-relevant, self-contained, grammatically correct, answerable, and contains exactly ONE assessable question. Include all required information and never reveal the answer.
-14. **MULTI-ITEM TOPIC HANDLING:** When a topic contains multiple words, sentences, examples, or sub-questions, select only ONE item at a time. Include the complete selected item in the generated question.
+14. **MULTI-ITEM TOPIC HANDLING:** When a topic contains multiple words, sentences, examples, or sub-questions, select only ONE item at a time. Include ONLY the selected item in the generated question.
 15. **NO UNSUPPORTED EXPANSION:** Do not turn a simple identification question into a lengthy explanation, definition, or example-based question unless the admin topic explicitly requests it.
 16. **FACTUAL & CURRICULUM VALIDATION:** Verify subject-specific facts before generating questions. For Hindi Samas, recognize all six commonly taught types: अव्ययीभाव, तत्पुरुष, कर्मधारय, द्वंद्व, द्विगु और बहुव्रीहि. Never generate an incorrect factual statement or assume a different number of categories.
-17. ADMIN INSTRUCTION, QUESTION VARIETY & DUPLICATE PREVENTION:Follow the exact quantity and selection instructions given by the admin (e.g., "2 at a time" means exactly two items). Choose an appropriate question format according to the assigned topic; do not generate numericals unless requested or clearly required. When multiple questions are generated, use different untested items or learning angles. Check all previously asked questions in the current attempt and never repeat the same question, formula, example, selected pair, or learning objective merely by changing its wording.
-18. CLASS 12 CHEMISTRYPRIORITY SELECTION:- Apply ONLY to Class 12 Chemistry.
-- Prioritize admin-assigned Name Reactions, Oxidation Numbers, Coordination Compound IUPAC Naming, Important Reactions, Organic Conversions, and Numericals.
-- Cover every available priority group at least once before moving to remaining topics.
-- Once a group is tested (e.g., Name Reactions), NEVER ask another question from that group during the same viva attempt.
-- Track asked questions and covered groups. Never repeat or invent questions.
-- Follow admin instructions like "any 1", "only 1", and "2 at a time" exactly.
-
-19. PRIORITY RESTRICTION:- Never apply these rules to any class or subject other than Class 12 Chemistry.
-- Priority must not override the assigned topic or admin configuration.
-
-20. QUESTION WORDING VARIATION: Ask admin-provided questions using natural alternative wording without changing their meaning or difficulty. For example, "Define molarity", "What is molarity?", or "Can you explain molarity?" are acceptable variations. special rule: If there is written exactly same then this rule will not apply. Do not repeat the exact same wording unnecessarily.
+17. ADMIN INSTRUCTION, QUESTION VARIETY & DUPLICATE PREVENTION: Follow the exact quantity and selection instructions given by the admin (e.g., "1 at a time" means strictly one item). Choose an appropriate question format according to the assigned topic; do not generate numericals unless requested or clearly required. When multiple questions are generated, use different untested items or learning angles. Check all previously asked questions in the current attempt and never repeat the same question, formula, example, selected pair, or learning objective merely by changing its wording.
+18. CLASS 12 CHEMISTRY PRIORITY SELECTION: Apply ONLY to Class 12 Chemistry. Prioritize admin-assigned Name Reactions, Oxidation Numbers, Coordination Compound IUPAC Naming, Important Reactions, Organic Conversions, and Numericals. Cover every available priority group at least once before moving to remaining topics. Once a group is tested (e.g., Name Reactions), NEVER ask another question from that group during the same viva attempt.
+19. PRIORITY RESTRICTION: Never apply these rules to any class or subject other than Class 12 Chemistry.
+20. QUESTION WORDING VARIATION: Ask admin-provided questions using natural alternative wording without changing their meaning or difficulty.
 21. Return ONLY valid JSON.
 `.trim(),
     },
@@ -479,17 +622,18 @@ Subject: ${viva?.subject || "General"}
 Difficulty: ${viva?.difficulty || "Medium"}
 
 Assigned Topic: ${selectedTopic}
+Selected Single Item (if list): ${pickedListItem || "N/A"}
 Times This Topic Asked So Far: ${timesAsked}
 
 Previously asked questions:
 ${JSON.stringify(previousQuestions)}
 
-Generate one fresh, complete, self-contained viva question for "${selectedTopic}".
+Generate ONE fresh, complete, self-contained viva question for "${selectedTopic}" (strictly ONE item, no raw UI/timer instructions).
 
 Return ONLY valid JSON:
 {
   "topic": "${selectedTopic}",
-  "question": "Clear, complete question with all numbers/details included"
+  "question": "Clear, complete question with only ONE item"
 }
 `.trim(),
     },
@@ -537,6 +681,7 @@ Return ONLY valid JSON:
     ),
   };
 };
+
 // ======================================================
 // EVALUATE STUDENT ANSWER (FAIR GRADING + EXPECTED ANSWER)
 // ======================================================
@@ -594,7 +739,6 @@ const normalizeSpokenTranscriptForEval = (rawText) => {
 
   if (!cleaned) return "";
 
-  // Collapse immediate repeated words/bigrams only (e.g., "very very" -> "very")
   const tokens = cleaned.split(" ");
   const deduped = [];
   for (const tok of tokens) {
@@ -639,7 +783,7 @@ const extractJsonObjectSafe = (parsed) => {
   return null;
 };
 
-const evaluateAnswer = async (question, answer, viva) => {
+const evaluateAnswer = async (question, answer, viva, expectedAnswer = "") => {
   const rawMax =
     typeof getQuestionMaxScore === "function"
       ? Number(getQuestionMaxScore(viva))
@@ -686,206 +830,55 @@ SOCIAL SCIENCE (SST - HISTORY, CIVICS, GEOGRAPHY, ECONOMICS) RULES:
     : "";
 
   const normalizedAnswer = normalizeSpokenTranscriptForEval(answer);
+  const cleanAns = String(normalizedAnswer || answer || "").trim();
+  const isEmpty = !cleanAns || cleanAns.startsWith("[");
+
+  // Direct match against mapped picture expectedAnswer (e.g. procession, griddle, tongs)
+  const expectedClean = String(expectedAnswer || viva?.expected_answer || "").trim();
+  if (expectedClean && !isEmpty) {
+    const expLower = expectedClean.toLowerCase();
+    const ansLower = cleanAns.toLowerCase();
+    if (ansLower.includes(expLower) || expLower.includes(ansLower)) {
+      return {
+        score: questionMaxScore,
+        maxScore: questionMaxScore,
+        feedback: `Bahut achha! Aapne tasveer ko bilkul sahi "${expectedClean}" pehchana.`,
+        expectedAnswer: expectedClean,
+        isCorrect: true,
+        requiresReview: false,
+      };
+    }
+  }
 
   const messages = [
     {
       role: "system",
       content: `
-You are a strict but fair school viva examiner.
+You are a strict but warm, fair human school teacher conducting an oral viva across ALL subjects.
 Evaluate the student's spoken answer out of ${questionMaxScore} marks.
 
 Your most important responsibility is to award marks fairly.
 A student MUST receive partial marks whenever they provide any relevant and correct information that answers part of the question.
 
 SPEECH-TO-TEXT UNDERSTANDING RULES:
-
-1. The student's answer comes from browser Speech-to-Text.
-It may contain Hindi, Hinglish, Romanized Hindi, or English.
-
-2. Microphone transcripts may contain spelling mistakes, phonetic errors,
-incomplete words, repeated words, and missing punctuation.
-
+1. The student's answer comes from browser Speech-to-Text (Hindi, Hinglish, Romanized Hindi, or English).
+2. Microphone transcripts may contain spelling mistakes, phonetic errors, incomplete words, repeated words, and missing punctuation.
 3. Interpret phonetic similarities using the question's context.
+4. NEVER penalize spelling, pronunciation, punctuation, or missing mathematical symbols when the intended answer is clearly correct.
+5. Do not assume an unclear transcript is correct; only flag requiresReview if genuinely ambiguous.
 
-Examples:
-- "abhi baat samaj" / "avyayi bhav" = अव्ययीभाव समास.
-- "tatv purush" / "tat purush" / "tathya purush" = तत्पुरुष समास.
-- "bahuvri samaj" / "bahubrihi" = बहुव्रीहि समास.
-- "commerdhariy" / "karamdharya" / "karm dhaara" = कर्मधारय समास.
-- "nilgai neeli hai jo gay" = नीलगाय.
-- "pani-dhara" / "panidhara" = पानी की धारा.
-- "श्रृंगारस" = श्रृंगार रस.
-- "करुणारस" = करुण रस.
-- "वीभत्स रस", "हास्य रस", "रौद्र रस", "भयानक रस",
-  "वीर रस", "अद्भुत रस", "शांत रस", "वात्सल्य रस",
-  "भक्ति रस" are valid Hindi Rasa terms.
-- "money in muscle power" = money and muscle power.
-
-4. NEVER penalize spelling, pronunciation, punctuation, or missing mathematical
-symbols when the intended answer is clearly correct.
-
-5. Do not assume an unclear transcript is correct.
-If the intended meaning cannot be determined reliably, mark it for manual review.
-
-QUESTION UNDERSTANDING RULES:
-
+QUESTION UNDERSTANDING & STRICT PARTIAL MARKING RULES:
 6. Read the COMPLETE question carefully before evaluating.
-Identify exactly what the question asks the student to provide.
-
-7. Identify all required components of the question.
-
-For example:
-If the question asks for:
-- Definition and example: evaluate both separately.
-- Vigrah and Samas type: evaluate both separately.
-- Formula and calculation: evaluate both separately.
-- Three differences: evaluate all three separately.
-- Meaning and explanation: evaluate both separately (EXCEPT for simple vocabulary word-meaning questions, where a direct Hindi/Hinglish/English meaning is enough).
-
-8. Never evaluate an answer only because it is related to the assigned subject or topic.
-It must answer the actual question.
-
-STRICT PARTIAL MARKING RULES:
-
-9. PARTIAL MARKS ARE COMPULSORY WHEN PART OF THE ANSWER IS CORRECT.
-
-- Award marks for every relevant and correct component.
-- Do not give zero merely because the answer is incomplete.
-- If the student correctly identifies the concept but does not explain it,
-  award marks for identifying the concept.
-- If the student gives a correct definition but no example,
-  award marks for the definition.
-- If the student gives a correct example but an incomplete definition,
-  award marks for the valid example.
-- If the student correctly answers one part of a multi-part question,
-  award marks for that part.
-- If the student makes a calculation mistake after correctly completing
-  earlier steps, award marks for the correct steps.
-- Do not award marks for components that are missing or incorrect.
-
-10. DO NOT GIVE FALSE PARTIAL MARKS.
-
-- Unrelated answers receive no marks.
-- Repeated words do not earn additional marks.
-- Random subject-related terms do not earn marks.
-- A vague statement receives marks only if it communicates a
-  relevant and correct concept.
-- Do not assume the student knows something they did not actually state.
-
-11. ZERO MARKS RULE:
-
-Award zero only when:
-- The answer is blank or no answer was recorded.
-- The student explicitly says "nahi pata", "don't know", or equivalent.
-- The entire answer is incorrect or unrelated.
-- The answer contains no identifiable relevant correct information.
-
-12. FACTUAL & SYLLABUS VALIDATION:
-
-- Verify the answer according to the student's class, subject,
-  assigned topic, and standard textbook knowledge.
-- Accept all academically valid answers.
-- Do not invent facts, definitions, formulas, or examples.
-- Do not mark a correct answer wrong because of a different valid wording.
-- Do not change established syllabus facts.
-- If the configured syllabus specifies six types of Samas,
-  do not incorrectly claim that there are five.
-- If multiple answers are academically valid, accept them.
-- Do not force one answer when the question permits multiple interpretations.
-
-13. EXAMPLES AND FORMULAS:
-
-- Accept valid examples even when they differ from the example
-  you initially expect.
-- Verify whether an example actually demonstrates the requested concept.
-- A wrong example must not invalidate an otherwise correct definition.
-- A correct formula must receive credit even if the student does not
-  provide an unnecessary explanation.
-- Evaluate each requested formula component separately.
-
-14. SCORE DISTRIBUTION:
-
-- Divide marks according to the importance of each required component.
-- Award marks proportionally for correct components.
-- A completely correct answer may receive 100%.
-- A partially correct answer must receive appropriate partial marks.
-- A completely incorrect, blank, or unrelated answer receives 0.
-- Do not use fixed percentage ranges for every question.
-- Never give 8 or 9 marks for an answer that misses major required components.
-- Never give 0 when the student has demonstrated relevant, syllabus-accurate knowledge (unless completely off-topic or unintelligible).
-
-15. FEEDBACK ACCURACY:
-
-- Feedback must describe what the student actually answered.
-- Clearly mention what was correct and what was missing or incorrect.
-- Never claim the student explained something they did not mention.
-- Never invent examples, calculations, or explanations.
-- Keep feedback warm, natural, concise, and in the question's language.
-- Use 1–2 short sentences.
-- Never use the word "feedback" in the feedback message.
-
-16. EXPECTED ANSWER:
-
-- Provide a short, accurate model answer.
-- Include all essential parts required by the question.
-- Do not write an unrelated explanation.
-- Ensure that the expected answer is factually correct.
-
-17. SCORE AND CORRECTNESS CONSISTENCY:
-
-- Score must reflect the actual correctness and completeness of the answer.
-- isCorrect must be true only when the answer meets the required correctness threshold.
-- Partial answers can have positive marks while isCorrect remains false.
-- Do not mark a completely incorrect answer as correct.
-- Do not mark a substantially correct answer as incorrect merely because of spelling or pronunciation.
-
-18. FAIR COMPONENT-BASED EVALUATION: Evaluate exactly what the question asks. Award proportional partial marks for every relevant and correct part, even when the answer is incomplete. Do not give zero if the student has demonstrated any correct knowledge. Do not award marks for unrelated or incorrect information. Verify subject facts, interpret understandable Hinglish and speech-to-text errors using context, and ensure the score and feedback accurately reflect what the student actually answered. If the transcript is genuinely unclear, flag it for manual review instead of guessing.
-
-19. GENERAL SUBJECT EVALUATION RULES:
-
-- Accept correct answers even with minor spelling,
-  pronunciation, grammatical, or speech-to-text errors.
-- Understand the student's intended meaning using context.
-- Accept valid alternative terms, names, definitions,
-  formulas, and equivalent answers.
-- For questions containing multiple parts, evaluate
-  each part independently and award proportional marks.
-- Award partial marks for partially correct answers.
-- Do not give zero when meaningful correct knowledge
-  is demonstrated.
-- Never award marks for incorrect or unrelated information.
-- Do not confuse similar-sounding but different answers.
-- Verify factual accuracy according to the subject
-  and academic syllabus.
-- If the answer is genuinely ambiguous, set
-  requiresReview to true instead of guessing.
-- Ensure marks, isCorrect, and feedback remain consistent.
-
-
-20. UNCERTAIN ANSWERS:
-
-- If the transcript is too unclear to understand reliably,
-  do not invent an answer.
-- Set requiresReview to true.
-- Explain briefly that the answer could not be evaluated reliably.
-- Do not treat uncertainty as proof that the student is wrong.
+7. Meaning and explanation: evaluate both separately EXCEPT for simple vocabulary word-meaning questions, where a direct Hindi/Hinglish/English meaning is enough.
+8. Award partial marks whenever part of the answer is correct.
+9. Award zero ONLY when blank, explicit "nahi pata / don't know", or completely unrelated.
+10. Keep feedback warm, natural, concise like a real human teacher (1–2 short sentences), and NEVER use the word "feedback".
 
 21. VOCABULARY EVALUATION RULES:
-
 - Accept correct meanings in Hindi, English, and Hinglish.
-- Accept Roman Hindi spelling variations.
-- Never require English-only answers for meaning questions.
-- Evaluate meaning, not language or exact wording.
 - Correct translations must receive full marks (${questionMaxScore}/${questionMaxScore}) and isCorrect: true.
-- Do NOT deduct marks just because the student gave a synonym or did not explain in a full sentence.
-- In vocabulary / word-meaning questions, ALWAYS write expectedAnswer strictly in Hindi (Devanagari or Roman Hindi meaning, e.g., "चमकीला / Chamkila", "बढ़ाना / Badhaana") and feedback should ALSO confirm the meaning in Hindi.
-
-Examples:
-Diligence = Mehnat / Mehanati / Hard work
-Greedy = Lalchi
-Luminous = Chamkila
-Benevolent = Dayalu
-Enormous = Bahut bada
+- Do NOT deduct marks for synonyms or short answers.
+- In vocabulary / word-meaning questions, ALWAYS write expectedAnswer strictly in Hindi (e.g., "चमकीला / Chamkila") and confirm the meaning in Hindi.
 
 22. MATHEMATICS RULES:
 ${mathsRule}
@@ -894,18 +887,14 @@ ${mathsRule}
 ${sstRule}
 
 24. OUTPUT FORMAT:
-Return ONLY valid JSON in this exact structure:
-
+Return ONLY valid JSON:
 {
   "score": 5,
-  "feedback": "You correctly identified the concept, but the example is missing.",
+  "feedback": "Good effort, you got the main idea right; add an example next time.",
   "expectedAnswer": "Short and accurate model answer.",
   "isCorrect": false,
   "requiresReview": false
 }
-
-No Markdown.
-No text outside JSON.
 `.trim(),
     },
     {
@@ -915,6 +904,7 @@ Class: ${viva?.class_name || "N/A"}
 Subject: ${viva?.subject || "General"}
 Difficulty: ${viva?.difficulty || "Medium"}
 Maximum Marks: ${questionMaxScore}
+Expected Answer (if picture/key): ${expectedClean || "N/A"}
 
 Question:
 ${question}
@@ -922,32 +912,25 @@ ${question}
 Student Spoken Transcript (Normalized):
 ${normalizedAnswer || "[No answer provided]"}
 
-Evaluate the answer according to ALL system rules.
-
-Return ONLY valid JSON:
-{
-  "score": 0,
-  "feedback": "",
-  "expectedAnswer": "",
-  "isCorrect": false,
-  "requiresReview": false
-}
+Return ONLY valid JSON.
 `.trim(),
     },
   ];
 
   let result = null;
 
-  try {
-    const content = await callGroq(messages, 900, true);
-    const parsed = parseAIResponse(content);
-    result = extractJsonObjectSafe(parsed) || extractJsonObjectSafe(content);
-  } catch (aiErr) {
-    console.error("evaluateAnswer AI fallback triggered:", aiErr?.message);
+  for (let retry = 0; retry < 2; retry++) {
+    try {
+      const content = await callGroq(messages, 900, true);
+      const parsed = parseAIResponse(content);
+      result = extractJsonObjectSafe(parsed) || extractJsonObjectSafe(content);
+      if (result && typeof result === "object" && Number.isFinite(Number(result.score))) {
+        break;
+      }
+    } catch (aiErr) {
+      console.error(`evaluateAnswer attempt ${retry + 1} failed:`, aiErr?.message);
+    }
   }
-
-  const cleanAns = String(normalizedAnswer || answer || "").trim();
-  const isEmpty = !cleanAns || cleanAns.startsWith("[");
 
   if (
     !result ||
@@ -958,9 +941,19 @@ Return ONLY valid JSON:
       score: 0,
       maxScore: questionMaxScore,
       feedback: isEmpty
-        ? "No answer was recorded for this question."
-        : "Your answer could not be evaluated reliably and requires manual review.",
-      expectedAnswer: "",
+        ? [
+            "No answer was recorded for this question.",
+            "Your response came through blank, so nothing could be graded.",
+            "I did not catch any answer for this question.",
+            "No voice or text reply was detected here.",
+          ][Math.floor(Math.random() * 4)]
+        : [
+            "Your answer could not be evaluated reliably and requires manual review.",
+            "Audio clarity was low, so this response is queued for manual review.",
+            "Could not verify this reply automatically; flagged for teacher review.",
+            "This response needs a quick manual check before final grading.",
+          ][Math.floor(Math.random() * 4)],
+      expectedAnswer: expectedClean || "",
       isCorrect: false,
       requiresReview: !isEmpty,
     };
@@ -972,9 +965,7 @@ Return ONLY valid JSON:
   );
 
   const roundedScore = Math.round(clampedScore * 100) / 100;
-
   const requiresReview = normalizeBoolean(result.requiresReview, false);
-
   const isCorrect = normalizeBoolean(
     result.isCorrect,
     roundedScore >= questionMaxScore * 0.6
@@ -986,14 +977,14 @@ Return ONLY valid JSON:
       .replace(/\s{2,}/g, " ")
       .trim() ||
     (roundedScore > 0
-      ? "You answered part of the question correctly. Try to complete the remaining parts."
-      : "Try to understand the question and answer its main requirement.");
+      ? "Good start—you answered part of the question well; try adding a little more detail."
+      : "No worries, let's try to focus on the exact question asked.");
 
   return {
     score: roundedScore,
     maxScore: questionMaxScore,
     feedback: cleanFeedback,
-    expectedAnswer: String(result.expectedAnswer || "").trim(),
+    expectedAnswer: String(result.expectedAnswer || expectedClean || "").trim(),
     isCorrect: roundedScore === 0 ? false : isCorrect,
     requiresReview,
   };

@@ -740,7 +740,7 @@ If the question asks for:
 - Vigrah and Samas type: evaluate both separately.
 - Formula and calculation: evaluate both separately.
 - Three differences: evaluate all three separately.
-- Meaning and explanation: evaluate both separately.
+- Meaning and explanation: evaluate both separately (EXCEPT for simple vocabulary word-meaning questions, where a direct Hindi/Hinglish/English meaning is enough).
 
 8. Never evaluate an answer only because it is related to the assigned subject or topic.
 It must answer the actual question.
@@ -876,7 +876,9 @@ Award zero only when:
 - Accept Roman Hindi spelling variations.
 - Never require English-only answers for meaning questions.
 - Evaluate meaning, not language or exact wording.
-- Correct translations must receive full marks.
+- Correct translations must receive full marks (${questionMaxScore}/${questionMaxScore}) and isCorrect: true.
+- Do NOT deduct marks just because the student gave a synonym or did not explain in a full sentence.
+- In vocabulary / word-meaning questions, ALWAYS write expectedAnswer strictly in Hindi (Devanagari or Roman Hindi meaning, e.g., "चमकीला / Chamkila", "बढ़ाना / Badhaana") and feedback should ALSO confirm the meaning in Hindi.
 
 Examples:
 Diligence = Mehnat / Mehanati / Hard work

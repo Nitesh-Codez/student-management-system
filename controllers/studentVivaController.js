@@ -7,17 +7,32 @@ const { createClient } = require("@supabase/supabase-js");
 
 const GROQ_API_KEY = (process.env.GROQ_API_KEY || "").trim();
 
-const GROQ_MODELS = [
-  process.env.GROQ_PRIMARY_MODEL || "openai/gpt-oss-20b",
-  process.env.GROQ_SECONDARY_MODEL || "qwen/qwen3.8-27b",
-  process.env.GROQ_TERTIARY_MODEL || "openai/gpt-oss-120b",
-  process.env.GROQ_QUATERNARY_MODEL || "allam-2-7b",
-].filter(Boolean);
+const GROQ_MODELS = (
+  process.env.GROQ_MODELS ||
+  [
+    process.env.GROQ_PRIMARY_MODEL || "openai/gpt-oss-20b",
+    process.env.GROQ_SECONDARY_MODEL || "qwen/qwen3.8-27b",
+    process.env.GROQ_TERTIARY_MODEL || "openai/gpt-oss-120b",
+    process.env.GROQ_QUATERNARY_MODEL || "allam-2-7b",
+  ].join(",")
+)
+  .split(",")
+  .map((model) => model.trim())
+  .filter(Boolean);
+
+const GROQ_VISION_MODEL =
+  process.env.GROQ_VISION_MODEL || "qwen/qwen3.8-27b";
 
 const DEFAULT_MAX_SCORE = 10;
 const MAX_QUESTIONS = 50;
 const MAX_ANSWER_LENGTH = 5000;
-const MAX_TOPIC_REPEATS = 2;
+
+const MAX_TOPIC_REPEATS = Math.max(
+  1,
+  Number(process.env.MAX_TOPIC_REPEATS || 3)
+);
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
@@ -25,12 +40,10 @@ const supabase = createClient(
 );
 
 const BUCKET = "assignments";
-
 // ======================================================
 // COMMON HELPERS
 // ======================================================
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const getStudentId = (req) => {
   const id =
@@ -146,31 +159,308 @@ const deleteSnapshotsFromAssignmentsBucket = async (paths = []) => {
 };
 
 // ======================================================
-// GROQ AI SERVICE (MULTI-MODEL ROTATION + RETRY)
+// COMPLETE GROQ AI VIVA SERVICE
+// TEXT + IMAGE QUESTIONS | MODEL ROTATION | RETRY
+// INTELLIGENT QUESTION GENERATION | FAIR EVALUATION
 // ======================================================
 
-const callGroq = async (messages, maxTokens = 450, expectJson = false) => {
+// Required existing backend dependencies:
+// - db: PostgreSQL connection (db.query)
+// - Node.js with global fetch and AbortController
+// - GROQ_API_KEY in environment variables
+
+
+
+
+
+// ======================================================
+// COMMON HELPERS
+// ======================================================
+
+const normalizeBoolean = (val, fallback = false) => {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "number") return val > 0;
+
+  if (typeof val === "string") {
+    const clean = val.trim().toLowerCase();
+
+    if (["true", "yes", "1", "correct"].includes(clean)) return true;
+    if (["false", "no", "0", "incorrect"].includes(clean)) return false;
+  }
+
+  return fallback;
+};
+
+
+const parseAIResponse = (content) => {
+  const cleaned = String(content || "")
+    .replace(/```json/gi, "")
+    .replace(/```/g, "")
+    .trim();
+
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+
+  if (start === -1 || end <= start) {
+    throw new Error("Invalid AI JSON response");
+  }
+
+  return JSON.parse(cleaned.slice(start, end + 1));
+};
+
+
+const extractJsonObjectSafe = (parsed) => {
+  if (!parsed) return null;
+
+  if (typeof parsed === "object" && !Array.isArray(parsed)) {
+    return parsed.data && typeof parsed.data === "object"
+      ? parsed.data
+      : parsed;
+  }
+
+  if (typeof parsed === "string") {
+    try {
+      return parseAIResponse(parsed);
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+};
+
+
+const normalizeSpokenTranscriptForEval = (rawText) => {
+  const cleaned = String(rawText || "")
+    .replace(/\bmoney\s+in\s+muscle\s+power\b/gi, "money and muscle power")
+    .replace(/\bwoman\s+got\s+the\s+jobs\s+for\s+journalist\b/gi, "women got jobs as journalists")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!cleaned) return "";
+
+  const tokens = cleaned.split(" ");
+  const deduped = [];
+
+  for (const token of tokens) {
+    const previous = deduped[deduped.length - 1];
+
+    if (
+      previous &&
+      previous.toLowerCase() === token.toLowerCase()
+    ) {
+      continue;
+    }
+
+    deduped.push(token);
+  }
+
+  return deduped.join(" ");
+};
+
+
+const isHindiSubjectOrTopic = (viva, topicText = "") => {
+  const combined = `${viva?.subject || ""} ${viva?.title || ""} ${topicText}`.toLowerCase();
+
+  return (
+    combined.includes("hindi") ||
+    combined.includes("hindee") ||
+    combined.includes("व्याकरण") ||
+    combined.includes("समास") ||
+    combined.includes("रस") ||
+    combined.includes("छंद") ||
+    combined.includes("अलंकार") ||
+    /[\u0900-\u097F]/.test(String(topicText || ""))
+  );
+};
+
+
+const isMathsSubject = (viva) => {
+  const combined = `${viva?.subject || ""} ${viva?.title || ""}`.toLowerCase();
+
+  return (
+    combined.includes("math") ||
+    combined.includes("ganit") ||
+    combined.includes("गणित")
+  );
+};
+
+
+const isSstSubject = (viva) => {
+  const combined = `${viva?.subject || ""} ${viva?.title || ""}`.toLowerCase();
+
+  return (
+    combined.includes("sst") ||
+    combined.includes("social") ||
+    combined.includes("history") ||
+    combined.includes("geography") ||
+    combined.includes("civics") ||
+    combined.includes("political") ||
+    combined.includes("economics") ||
+    combined.includes("सामाजिक")
+  );
+};
+
+
+const isClass12Chemistry = (viva) => {
+  const className = String(viva?.class_name || "").toLowerCase();
+  const subject = String(viva?.subject || "").toLowerCase();
+
+  return (
+    (className.includes("12") || className.includes("xii")) &&
+    (subject.includes("chemistry") || subject.includes("रसायन"))
+  );
+};
+
+
+const getQuestionMaxScoreSafe = (viva) => {
+  const raw = Number(
+    viva?.marks_per_question ||
+    viva?.question_marks ||
+    viva?.max_marks ||
+    10
+  );
+
+  return Number.isFinite(raw) && raw > 0 ? raw : 10;
+};
+
+
+// ======================================================
+// IMAGE URL HELPERS
+// ======================================================
+
+const extractImageUrls = (text) => {
+  const matches = String(text || "").match(/https?:\/\/[^\s"'<>]+/gi) || [];
+
+  const urls = [];
+
+  for (let value of matches) {
+    value = value.replace(/[),.;!?]+$/g, "");
+
+    try {
+      const parsed = new URL(value);
+
+      // Only allow publicly hosted HTTPS images.
+      if (parsed.protocol !== "https:") continue;
+
+      if (
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "0.0.0.0" ||
+        parsed.hostname.endsWith(".local")
+      ) {
+        continue;
+      }
+
+      if (!urls.includes(parsed.href)) {
+        urls.push(parsed.href);
+      }
+    } catch {
+      // Ignore invalid URLs.
+    }
+  }
+
+  return urls.slice(0, 3);
+};
+
+
+const removeImageUrlsFromTopic = (topic) => {
+  return String(topic || "")
+    .replace(/https?:\/\/[^\s"'<>]+/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+};
+
+
+// ======================================================
+// GROQ AI SERVICE
+// TEXT MODEL ROTATION + IMAGE VISION MODEL + RETRY
+// ======================================================
+
+const callGroq = async (
+  messages,
+  maxTokens = 450,
+  expectJson = false,
+  options = {}
+) => {
   if (!GROQ_API_KEY) {
     throw new Error("GROQ_API_KEY is missing");
   }
 
+  const imageUrls = Array.isArray(options?.imageUrls)
+    ? options.imageUrls.slice(0, 3)
+    : [];
+
+  const isVisionRequest = imageUrls.length > 0;
+
+  const models = isVisionRequest
+    ? [GROQ_VISION_MODEL]
+    : GROQ_MODELS;
+
+  if (!models.length) {
+    throw new Error("No Groq models configured");
+  }
+
   let lastError = new Error("Empty Groq response");
 
-  for (const modelName of GROQ_MODELS) {
+  for (const modelName of models) {
     for (let attempt = 0; attempt < 2; attempt++) {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 30000);
+
+      const timeout = setTimeout(
+        () => controller.abort(),
+        45000
+      );
 
       try {
+        const requestMessages = messages.map((message) => ({
+          ...message,
+        }));
+
+        // Attach images to the final user message.
+        if (isVisionRequest) {
+          const lastUserIndex = requestMessages
+            .map((message) => message.role)
+            .lastIndexOf("user");
+
+          if (lastUserIndex === -1) {
+            throw new Error("Vision request requires a user message");
+          }
+
+          const lastUserMessage = requestMessages[lastUserIndex];
+
+          const textContent =
+            typeof lastUserMessage.content === "string"
+              ? lastUserMessage.content
+              : Array.isArray(lastUserMessage.content)
+                  .map((part) => part?.text || "")
+                  .join("\n");
+
+          lastUserMessage.content = [
+            {
+              type: "text",
+              text: textContent,
+            },
+            ...imageUrls.map((url) => ({
+              type: "image_url",
+              image_url: {
+                url,
+              },
+            })),
+          ];
+        }
+
         const payload = {
           model: modelName,
-          messages,
-          temperature: 0.4,
+          messages: requestMessages,
+          temperature: 0.3,
           max_tokens: maxTokens,
         };
 
         if (expectJson) {
-          payload.response_format = { type: "json_object" };
+          payload.response_format = {
+            type: "json_object",
+          };
         }
 
         const response = await fetch(
@@ -190,21 +480,28 @@ const callGroq = async (messages, maxTokens = 450, expectJson = false) => {
 
         if (!response.ok) {
           const error = new Error(
-            data?.error?.message || `Groq API failed (${response.status})`
+            data?.error?.message ||
+            `Groq API failed (${response.status})`
           );
+
           error.status = response.status;
           throw error;
         }
 
-        const msg = data?.choices?.[0]?.message;
+        const message = data?.choices?.[0]?.message;
         let content = "";
 
-        if (typeof msg?.content === "string" && msg.content.trim()) {
-          content = msg.content.trim();
-        } else if (Array.isArray(msg?.content)) {
-          content = msg.content
+        if (
+          typeof message?.content === "string" &&
+          message.content.trim()
+        ) {
+          content = message.content.trim();
+        } else if (Array.isArray(message?.content)) {
+          content = message.content
             .map((part) =>
-              typeof part === "string" ? part : part?.text || ""
+              typeof part === "string"
+                ? part
+                : part?.text || ""
             )
             .join(" ")
             .trim();
@@ -214,13 +511,18 @@ const callGroq = async (messages, maxTokens = 450, expectJson = false) => {
           return content;
         }
 
-        lastError = new Error(`Empty Groq response from ${modelName}`);
-      } catch (err) {
-        lastError = err;
-        const status = err?.status || 0;
+        lastError = new Error(
+          `Empty Groq response from ${modelName}`
+        );
+      } catch (error) {
+        lastError = error;
+
+        const status = error?.status || 0;
+
         const isTransient =
-          err?.name === "AbortError" ||
+          error?.name === "AbortError" ||
           status === 429 ||
+          status === 500 ||
           status === 502 ||
           status === 503 ||
           status === 504;
@@ -230,7 +532,7 @@ const callGroq = async (messages, maxTokens = 450, expectJson = false) => {
         }
 
         if (attempt === 0) {
-          await sleep(350);
+          await sleep(500);
         }
       } finally {
         clearTimeout(timeout);
@@ -241,28 +543,9 @@ const callGroq = async (messages, maxTokens = 450, expectJson = false) => {
   throw lastError;
 };
 
-// ======================================================
-// JSON PARSER
-// ======================================================
-
-const parseAIResponse = (content) => {
-  const cleaned = String(content || "")
-    .replace(/```json/gi, "")
-    .replace(/```/g, "")
-    .trim();
-
-  const start = cleaned.indexOf("{");
-  const end = cleaned.lastIndexOf("}");
-
-  if (start === -1 || end <= start) {
-    throw new Error("Invalid AI JSON response");
-  }
-
-  return JSON.parse(cleaned.slice(start, end + 1));
-};
 
 // ======================================================
-// GET ADMIN TOPICS & ATTEMPT HISTORY
+// DATABASE: GET ADMIN TOPICS
 // ======================================================
 
 const getVivaTopics = async (vivaId) => {
@@ -285,6 +568,11 @@ const getVivaTopics = async (vivaId) => {
   return topics;
 };
 
+
+// ======================================================
+// DATABASE: GET ATTEMPT HISTORY
+// ======================================================
+
 const getAttemptHistory = async (attemptId) => {
   const result = await db.query(
     `SELECT
@@ -305,174 +593,19 @@ const getAttemptHistory = async (attemptId) => {
   return result.rows || [];
 };
 
-// ======================================================
-// GENERIC PICTURE-URL PARSER (NO HARDCODED BANK)
-// ======================================================
-const extractDirectImageUrl = (rawUrl = "") => {
-  const clean = String(rawUrl || "").trim().replace(/[.,;]+$/, "");
-  if (!clean) return "";
-
-  try {
-    const parsed = new URL(clean);
-    const mediaParam = parsed.searchParams.get("mediaurl");
-    if (mediaParam && /^https?:\/\//i.test(mediaParam)) {
-      return decodeURIComponent(mediaParam);
-    }
-    return parsed.toString();
-  } catch {
-    return /^https?:\/\//i.test(clean) ? clean : "";
-  }
-};
-
-const parseTopicPicturePairs = (topicText = "") => {
-  const raw = String(topicText || "");
-  const urlRegex = /https?:\/\/[^\s"'<>]+/gi;
-  const pairs = [];
-  let lastIndex = 0;
-  let match;
-
-  while ((match = urlRegex.exec(raw)) !== null) {
-    const prefix = raw.slice(lastIndex, match.index);
-    const labelPart = prefix.split(/[:\n]/).pop() || "";
-    const answer = labelPart
-      .replace(/^[.\-\s]+|[.\-\s]+$/g, "")
-      .replace(/^(?:show picture|image|photo|picture)\s*(?:of)?\s*/i, "")
-      .trim();
-
-    const directUrl = extractDirectImageUrl(match[0]);
-    if (answer && directUrl) {
-      pairs.push({
-        answer,
-        rawUrl: match[0],
-        imageUrl: directUrl,
-      });
-    }
-    lastIndex = urlRegex.lastIndex;
-  }
-
-  return pairs;
-};
-
-const extractTopicListItems = (topicText = "") => {
-  const raw = String(topicText || "").trim();
-  if (!raw) return [];
-
-  const stripped = raw
-    .replace(/ask meaning of any one randomly\s*1 at a time/gi, "")
-    .replace(/give hindi and ask waht we say in english/gi, "")
-    .replace(/give hindi and ask what we say in english/gi, "")
-    .replace(/display .*?seconds\.?/gi, "")
-    .replace(/students must .*?seconds\.?/gi, "")
-    .replace(/within \d+ seconds/gi, "")
-    .replace(/\(.*?$/g, "")
-    .trim();
-
-  if (!stripped) return [];
-
-  return stripped
-    .split(/\.{2,}|\n|,|\||;|\s+\/\s+/)
-    .map((s) => s.replace(/^[.\-\s]+|[.\-\s]+$/g, "").trim())
-    .filter((s) => s.length >= 2 && s.length <= 80);
-};
-
-const isAdminUiInstructionTopic = (topicText = "") => {
-  const lower = String(topicText || "").toLowerCase();
-  return (
-    (lower.includes("speed test") ||
-      lower.includes("display incomplete") ||
-      lower.includes("within 10 seconds") ||
-      lower.includes("within 20 seconds")) &&
-    !lower.includes("?")
-  );
-};
 
 // ======================================================
-// GENERATE AI QUESTION (WITH RETRY + NON-REPEATING FALLBACK)
+// QUESTION GENERATION
+// INTELLIGENT TOPIC SELECTION + IMAGE UNDERSTANDING
 // ======================================================
-const isHindiSubjectOrTopic = (viva, topicText = "") => {
-  const combined = `${viva?.subject || ""} ${viva?.title || ""} ${topicText}`.toLowerCase();
-  return (
-    combined.includes("hindi") ||
-    combined.includes("hindee") ||
-    combined.includes("व्याकरण") ||
-    combined.includes("समास") ||
-    combined.includes("रस") ||
-    combined.includes("छंद") ||
-    combined.includes("अलंकार") ||
-    /[\u0900-\u097F]/.test(String(topicText || ""))
-  );
-};
 
-const buildFallbackQuestion = (
-  topic,
-  previousQuestions = [],
-  index = 1,
-  viva = null
+const generateQuestion = async (
+  viva,
+  topics,
+  history = []
 ) => {
-  const cleanTopic = String(topic || "General Topic").trim();
-  const isHindi = isHindiSubjectOrTopic(viva, cleanTopic);
-
-  const picturePairs = parseTopicPicturePairs(cleanTopic);
-  if (picturePairs.length > 0) {
-    const picked = picturePairs[index % picturePairs.length];
-    return isHindi
-      ? "इस तस्वीर को ध्यान से देखिए। इसे अंग्रेज़ी में क्या कहते हैं?"
-      : "Look at this picture. What do you call this in English?";
-  }
-
-  const listItems = extractTopicListItems(cleanTopic);
-  if (listItems.length > 1) {
-    const pickedItem =
-      listItems.find(
-        (it) =>
-          !previousQuestions.some((p) => p.toLowerCase().includes(it.toLowerCase()))
-      ) || listItems[index % listItems.length];
-
-    if (/meaning|english|hindi/i.test(cleanTopic)) {
-      return isHindi
-        ? `"${pickedItem}" को अंग्रेज़ी में क्या कहते हैं?`
-        : `What is the English word for "${pickedItem}"?`;
-    }
-  }
-
-  if (isAdminUiInstructionTopic(cleanTopic)) {
-    return isHindi
-      ? "रिक्त स्थान में सही प्रीपोज़िशन भरिए: The books are ___ the table. (in / on / under)"
-      : "Fill in the blank with the correct preposition: The books are ___ the table. (in / on / under)";
-  }
-
-  const candidates = isHindi
-    ? [
-        `${cleanTopic} — इसके बारे में मुख्य नियम या अवधारणा स्पष्ट रूप से बताइए।`,
-        `${cleanTopic} से जुड़ा एक उदाहरण और उसका महत्व समझाइए।`,
-        `${cleanTopic} के मुख्य बिंदु या प्रकार सरल शब्दों में बताइए।`,
-        `${cleanTopic} को लेकर एक व्यावहारिक प्रश्न का उत्तर स्पष्ट कीजिए।`,
-      ]
-    : [
-        `Explain the core concept or rule behind ${cleanTopic} clearly.`,
-        `Give one clear example of ${cleanTopic} and explain why it matters.`,
-        `State the key types or main points of ${cleanTopic} concisely.`,
-        `Answer a practical viva question based on ${cleanTopic}.`,
-      ];
-
-  const fresh = candidates.find(
-    (q) =>
-      !previousQuestions.some(
-        (p) => p.trim().toLowerCase() === q.toLowerCase()
-      )
-  );
-
-  return (
-    fresh ||
-    (isHindi
-      ? `${cleanTopic} (प्रश्न ${index}): इसका मुख्य अर्थ और उदाहरण बताइए।`
-      : `${cleanTopic} (Question ${index}): State its main meaning and give an example.`)
-  );
-};
-
-const generateQuestion = async (viva, topics, history = []) => {
   const cleanTopics = Array.isArray(topics)
-    ? topics.map((t) => String(t || "").trim()).filter(Boolean)
+    ? topics.map((topic) => String(topic || "").trim()).filter(Boolean)
     : [];
 
   if (!cleanTopics.length) {
@@ -480,139 +613,164 @@ const generateQuestion = async (viva, topics, history = []) => {
   }
 
   const safeHistory = Array.isArray(history) ? history : [];
+
   const topicCounts = {};
+
   cleanTopics.forEach((topic) => {
     topicCounts[topic] = 0;
   });
 
   safeHistory.forEach((item) => {
-    const matched = cleanTopics.find(
-      (t) =>
-        t.toLowerCase() === String(item?.topic_name || "").trim().toLowerCase()
+    const historyTopic = String(item?.topic_name || "").trim();
+
+    const matchedTopic = cleanTopics.find(
+      (topic) =>
+        topic.toLowerCase() === historyTopic.toLowerCase()
     );
-    if (matched) {
-      topicCounts[matched]++;
-    } else if (item?.topic_name) {
-      const key = String(item.topic_name).trim();
-      topicCounts[key] = (topicCounts[key] || 0) + 1;
+
+    if (matchedTopic) {
+      topicCounts[matchedTopic]++;
     }
   });
 
+  // First cover every topic at least once.
   const unaskedTopics = cleanTopics.filter(
     (topic) => (topicCounts[topic] || 0) === 0
   );
+
   const eligibleTopics =
     unaskedTopics.length > 0
       ? unaskedTopics
       : cleanTopics.filter(
-          (topic) => (topicCounts[topic] || 0) < MAX_TOPIC_REPEATS
+          (topic) =>
+            (topicCounts[topic] || 0) < MAX_TOPIC_REPEATS
         );
 
-  const pool = eligibleTopics.length > 0 ? eligibleTopics : cleanTopics;
-  const minCountInPool = Math.min(
+  const pool = eligibleTopics.length
+    ? eligibleTopics
+    : cleanTopics;
+
+  const minimumCount = Math.min(
     ...pool.map((topic) => topicCounts[topic] || 0)
   );
+
   const availableTopics = pool.filter(
-    (topic) => (topicCounts[topic] || 0) === minCountInPool
+    (topic) => (topicCounts[topic] || 0) === minimumCount
   );
 
   const selectedTopic =
-    availableTopics[Math.floor(Math.random() * availableTopics.length)];
-  const timesAsked = topicCounts[selectedTopic] || 0;
-
-  const hindiMode = isHindiSubjectOrTopic(viva, selectedTopic);
-
-  // Dynamic picture URL pair handling (1 at a time, zero hardcoded bank)
-  const picturePairs = parseTopicPicturePairs(selectedTopic);
-  if (picturePairs.length > 0) {
-    const usedAnswers = new Set(
-      safeHistory
-        .map((h) => String(h?.expected_answer || "").trim().toLowerCase())
-        .filter(Boolean)
-    );
-    const unused = picturePairs.filter(
-      (p) => !usedAnswers.has(p.answer.toLowerCase())
-    );
-    const chosen = (unused.length > 0 ? unused : picturePairs)[
-      Math.floor(Math.random() * (unused.length > 0 ? unused : picturePairs).length)
+    availableTopics[
+      Math.floor(Math.random() * availableTopics.length)
     ];
 
-    const questionText = hindiMode
-      ? "इस तस्वीर को ध्यान से देखिए। इसे अंग्रेज़ी में क्या कहते हैं?"
-      : "Look at this picture. What do you call this in English?";
+  const timesAsked = topicCounts[selectedTopic] || 0;
 
-    return {
-      topic: selectedTopic,
-      question: questionText,
-      imageUrl: chosen.imageUrl,
-      expectedAnswer: chosen.answer,
-      media: {
-        type: "image",
-        imageUrl: chosen.imageUrl,
-        alt: "Identify this in English",
-      },
-    };
-  }
-
-  const languageRule = hindiMode
-    ? "LANGUAGE RULE: Write the question cleanly in Hindi (Devanagari script) because this viva/topic is Hindi."
-    : "LANGUAGE RULE: Write the question strictly in clear, natural English. Do NOT use Hindi, Hinglish, or French words.";
-
-  const valueRule =
-    timesAsked === 0
-      ? "VALUE & DATA RULE: If the Assigned Topic already contains numbers, balls, equations, or data (e.g., '4 red and 6 blue balls'), KEEP THOSE EXACT NUMBERS AND DETAILS inside your question. NEVER drop the numbers or say 'this bag' without stating the contents."
-      : "VALUE & DATA RULE: This topic was already asked once before. Ask a fresh variation by changing the numbers/values cleanly while keeping every number and detail explicitly stated inside the question.";
+  const imageUrls = extractImageUrls(selectedTopic);
+  const cleanTopic = removeImageUrlsFromTopic(selectedTopic);
 
   const previousQuestions = safeHistory
     .map((item) => String(item?.question || "").trim())
     .filter(Boolean);
 
   const previousLower = new Set(
-    previousQuestions.map((q) => q.trim().toLowerCase())
+    previousQuestions.map((question) =>
+      question.toLowerCase()
+    )
   );
 
-  const listItems = extractTopicListItems(selectedTopic);
-  const pickedListItem =
-    listItems.length > 1
-      ? listItems.find(
-          (it) =>
-            !previousQuestions.some((p) => p.toLowerCase().includes(it.toLowerCase()))
-        ) || listItems[Math.floor(Math.random() * listItems.length)]
-      : "";
+  const hindiMode = isHindiSubjectOrTopic(
+    viva,
+    cleanTopic
+  );
+
+  const languageRule = hindiMode
+    ? "Write the question in clear Hindi using Devanagari script."
+    : "Write the question in clear, natural English. Do not use Hindi or Hinglish.";
+
+  const chemistryMode = isClass12Chemistry(viva);
 
   const messages = [
     {
       role: "system",
       content: `
-You are an experienced, sharp Indian school teacher conducting an oral viva.
-Generate EXACTLY ONE clear, self-contained, logical viva question.
+You are an experienced school teacher and intelligent oral viva examiner.
 
+Your task is to generate exactly ONE high-quality question from the assigned topic.
+
+LANGUAGE:
 ${languageRule}
-${valueRule}
 
-Strict Rules:
-1. EXACT TOPIC RULE: Stay strictly focused on the Assigned Topic, preserve its meaning and learning objective, and match the student's class and difficulty. Never introduce unrelated concepts or combine different topics.
-2. NEVER repeat any previously asked question; if a topic is asked a second time, change the example, number, or angle.
-3. SELF-CONTAINED & LOGICAL RULE: NEVER refer to "this bag", "given sentences", "following options", or "above figure" unless you include those exact numbers, contents, sentences, or values inside the question itself.
-4. COMPLETE QUESTION POLISH RULE: On the first time a topic is asked, if it is already a complete question or math problem, keep its exact meaning and numbers intact and polish only its wording so it sounds natural in a viva.
-5. ADMIN INSTRUCTION RULE: Convert raw UI/timer/admin instructions (like "Display incomplete sentences...", "within 10 seconds", "Ask meaning of any one randomly 1 at a time") into a REAL spoken question. NEVER paste raw admin instructions or long word lists into the question.
-6. Do NOT invent fake options or non-existent grammar/subject categories.
-7. ONE ITEM RULE: Ask ONE clear question at a time. If a topic contains multiple items, sentences, examples, or sub-questions, select ONLY ONE item randomly and include ONLY that single item.
-8. Keep math equations, exponents, and Hindi/English text clean and readable. NEVER use ^ or LaTeX dollar signs ($); always use proper Unicode superscripts and subscripts (such as x², x³, x₁, y₂, H₂O).
-9. Do NOT reveal or hint at the answer inside the question.
-10. Keep the question concise and natural to speak aloud in a viva.
-11. STORY RULE: If a topic requires a story, AI examiner must narrate a short story in 4–5 simple sentences, followed by exactly ONE relevant question about its content or moral. Never ask the student to narrate the story or reveal the answer.
-12. **FILL-UP & REARRANGEMENT:** Generate actual fill-in-the-blank questions and genuinely shuffled words for rearrangement. Never ask students to create questions themselves or provide already arranged sentences.
-13. **VALIDATION RULE:** Before returning JSON, ensure the question is topic-relevant, self-contained, grammatically correct, answerable, and contains exactly ONE assessable question. Include all required information and never reveal the answer.
-14. **MULTI-ITEM TOPIC HANDLING:** When a topic contains multiple words, sentences, examples, or sub-questions, select only ONE item at a time. Include ONLY the selected item in the generated question.
-15. **NO UNSUPPORTED EXPANSION:** Do not turn a simple identification question into a lengthy explanation, definition, or example-based question unless the admin topic explicitly requests it.
-16. **FACTUAL & CURRICULUM VALIDATION:** Verify subject-specific facts before generating questions. For Hindi Samas, recognize all six commonly taught types: अव्ययीभाव, तत्पुरुष, कर्मधारय, द्वंद्व, द्विगु और बहुव्रीहि. Never generate an incorrect factual statement or assume a different number of categories.
-17. ADMIN INSTRUCTION, QUESTION VARIETY & DUPLICATE PREVENTION: Follow the exact quantity and selection instructions given by the admin (e.g., "1 at a time" means strictly one item). Choose an appropriate question format according to the assigned topic; do not generate numericals unless requested or clearly required. When multiple questions are generated, use different untested items or learning angles. Check all previously asked questions in the current attempt and never repeat the same question, formula, example, selected pair, or learning objective merely by changing its wording.
-18. CLASS 12 CHEMISTRY PRIORITY SELECTION: Apply ONLY to Class 12 Chemistry. Prioritize admin-assigned Name Reactions, Oxidation Numbers, Coordination Compound IUPAC Naming, Important Reactions, Organic Conversions, and Numericals. Cover every available priority group at least once before moving to remaining topics. Once a group is tested (e.g., Name Reactions), NEVER ask another question from that group during the same viva attempt.
-19. PRIORITY RESTRICTION: Never apply these rules to any class or subject other than Class 12 Chemistry.
-20. QUESTION WORDING VARIATION: Ask admin-provided questions using natural alternative wording without changing their meaning or difficulty.
-21. Return ONLY valid JSON.
-`.trim(),
+STUDENT CONTEXT:
+- Match the student's class, subject and difficulty.
+- Use age-appropriate school-level language.
+- Keep the question natural to speak aloud.
+
+TOPIC RULES:
+1. Stay strictly within the assigned topic.
+2. Preserve all important details, numbers, equations and examples supplied by the admin.
+3. Follow admin instructions as instructions, not as question text.
+4. Never expose internal admin notes to the student.
+5. Never invent facts, options, data or syllabus categories.
+6. Ask exactly one assessable question.
+7. If the topic contains multiple items, select one item unless the admin explicitly asks for multiple items.
+8. If the admin asks for a particular quantity, follow that quantity exactly.
+9. If the assigned topic is already a complete question, preserve its meaning and difficulty.
+10. Do not give away the answer in the question.
+
+IMAGE RULES:
+1. If an image is provided, inspect its actual visual content.
+2. Understand the admin instruction and use the image as the question source.
+3. Do not assume what the image contains before examining it.
+4. If the admin asks to identify something, ask about the actual visible item.
+5. If the admin asks for a calculation, use the visible values accurately.
+6. If the image contains text, read it carefully.
+7. Do not invent details that cannot be seen.
+8. If the image is unclear or unreadable, return taskType "image_unclear" and explain this briefly in the question field.
+9. Never ask the student to describe an image when the admin has asked a specific question about it.
+
+QUESTION QUALITY:
+- Make every question self-contained.
+- Do not say "above image", "this figure", "given data" or "following options" without including the required content or presenting the image.
+- For fill-in-the-blanks, create an actual blank.
+- For rearrangement, provide genuinely shuffled words.
+- For stories, narrate a short story and ask one relevant question.
+- Do not turn simple identification questions into long explanations.
+- Never repeat a previous question or the same learning objective with superficial wording changes.
+- Use a fresh example or angle when the topic is repeated.
+- Keep mathematical notation readable. Use Unicode superscripts and subscripts where possible.
+
+CLASS 12 CHEMISTRY:
+${chemistryMode
+  ? `
+This is Class 12 Chemistry.
+Give priority to admin-assigned:
+- Name Reactions
+- Oxidation Numbers
+- Coordination Compound IUPAC Naming
+- Important Reactions
+- Organic Conversions
+- Numericals
+
+Respect the assigned topic and admin instructions.
+Use attempt history to avoid repeating already tested concepts or question groups.
+Do not invent reactions or chemical facts.
+`
+  : `
+Do not apply Class 12 Chemistry-specific priority rules.
+`}
+
+OUTPUT:
+Return ONLY valid JSON with these fields:
+{
+  "topic": "Assigned topic",
+  "question": "One complete question",
+  "taskType": "text | image_identification | image_calculation | image_reading | image_grammar | image_diagram | image_unclear | other",
+  "imageDescription": "Brief description of relevant image content, or empty string",
+  "expectedAnswer": "Short correct model answer for internal evaluation"
+}
+
+Do not include Markdown or text outside JSON.
+      `.trim(),
     },
     {
       role: "user",
@@ -621,28 +779,51 @@ Class: ${viva?.class_name || "N/A"}
 Subject: ${viva?.subject || "General"}
 Difficulty: ${viva?.difficulty || "Medium"}
 
-Assigned Topic: ${selectedTopic}
-Selected Single Item (if list): ${pickedListItem || "N/A"}
-Times This Topic Asked So Far: ${timesAsked}
+Assigned Topic:
+${cleanTopic || selectedTopic}
 
-Previously asked questions:
+Times this topic has been asked:
+${timesAsked}
+
+Previous questions in this attempt:
 ${JSON.stringify(previousQuestions)}
 
-Generate ONE fresh, complete, self-contained viva question for "${selectedTopic}" (strictly ONE item, no raw UI/timer instructions).
+Admin-provided image URLs:
+${imageUrls.length ? imageUrls.join("\n") : "No image attached"}
 
-Return ONLY valid JSON:
-{
-  "topic": "${selectedTopic}",
-  "question": "Clear, complete question with only ONE item"
-}
-`.trim(),
+Generate exactly one fresh question.
+
+Return only the required JSON object.
+      `.trim(),
     },
   ];
 
+  let lastError = null;
+
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const content = await callGroq(messages, 450, true);
+      const content = await callGroq(
+        messages,
+        900,
+        true,
+        {
+          imageUrls,
+        }
+      );
+
       const result = parseAIResponse(content);
+
+      const question = String(
+        result?.question || ""
+      ).trim();
+
+      if (!question || question.length > 1500) {
+        throw new Error("AI generated an invalid question");
+      }
+
+      if (previousLower.has(question.toLowerCase())) {
+        throw new Error("AI generated a repeated question");
+      }
 
       const matchedTopic =
         cleanTopics.find(
@@ -651,251 +832,266 @@ Return ONLY valid JSON:
             String(result?.topic || "").trim().toLowerCase()
         ) || selectedTopic;
 
-      const question = String(result?.question || "").trim();
+      return {
+        topic: matchedTopic,
+        question,
 
-      if (
-        question &&
-        question.length <= 1000 &&
-        !previousLower.has(question.toLowerCase())
-      ) {
-        return {
-          topic: matchedTopic,
-          question,
-        };
-      }
-    } catch (err) {
+        // Store these fields with the question in your database.
+        imageUrl: imageUrls[0] || null,
+        imageUrls,
+
+        taskType: String(
+          result?.taskType || (imageUrls.length ? "other" : "text")
+        ),
+
+        imageDescription: String(
+          result?.imageDescription || ""
+        ).trim(),
+
+        expectedAnswer: String(
+          result?.expectedAnswer || ""
+        ).trim(),
+      };
+    } catch (error) {
+      lastError = error;
+
       console.error(
         `generateQuestion attempt ${attempt + 1} failed:`,
-        err?.message
+        error?.message
       );
     }
   }
 
-  return {
-    topic: selectedTopic,
-    question: buildFallbackQuestion(
-      selectedTopic,
-      previousQuestions,
-      safeHistory.length + 1,
-      viva
-    ),
-  };
-};
-
-// ======================================================
-// EVALUATE STUDENT ANSWER (FAIR GRADING + EXPECTED ANSWER)
-// ======================================================
-const isMathsSubject = (viva) => {
-  const subj = String(viva?.subject || "").toLowerCase();
-  const title = String(viva?.title || "").toLowerCase();
-
-  return (
-    subj.includes("math") ||
-    subj.includes("ganit") ||
-    subj.includes("गणित") ||
-    title.includes("math") ||
-    title.includes("ganit") ||
-    title.includes("गणित")
+  // No unrelated hardcoded fallback question.
+  throw new Error(
+    `Question generation failed: ${lastError?.message || "Unknown error"}`
   );
 };
 
-const isSstSubject = (viva) => {
-  const subj = String(viva?.subject || "").toLowerCase();
-  const title = String(viva?.title || "").toLowerCase();
-  const combined = `${subj} ${title}`;
 
-  return (
-    combined.includes("sst") ||
-    combined.includes("social") ||
-    combined.includes("history") ||
-    combined.includes("geography") ||
-    combined.includes("civics") ||
-    combined.includes("political") ||
-    combined.includes("economics") ||
-    combined.includes("सामाजिक")
-  );
-};
+// ======================================================
+// ANSWER EVALUATION
+// FAIR MARKING + PARTIAL MARKS + IMAGE CONTEXT
+// ======================================================
 
-const normalizeBoolean = (val, fallback = false) => {
-  if (typeof val === "boolean") return val;
-  if (typeof val === "number") return val > 0;
-
-  if (typeof val === "string") {
-    const clean = val.trim().toLowerCase();
-
-    if (["true", "yes", "1", "correct"].includes(clean)) return true;
-    if (["false", "no", "0", "incorrect"].includes(clean)) return false;
-  }
-
-  return fallback;
-};
-
-const normalizeSpokenTranscriptForEval = (rawText) => {
-  const cleaned = String(rawText || "")
-    .replace(/\bmoney\s+in\s+muscle\s+power\b/gi, "money and muscle power")
-    .replace(/\bwoman\s+got\s+the\s+jobs\s+for\s+journalist\b/gi, "women got jobs as journalists")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  if (!cleaned) return "";
-
-  const tokens = cleaned.split(" ");
-  const deduped = [];
-  for (const tok of tokens) {
-    const prev = deduped[deduped.length - 1];
-    const prev2 = deduped[deduped.length - 2];
-    if (prev && prev.toLowerCase() === tok.toLowerCase()) continue;
-    if (
-      prev2 &&
-      deduped.length >= 2 &&
-      prev2.toLowerCase() === tok.toLowerCase() &&
-      prev &&
-      prev.toLowerCase() === deduped[deduped.length - 3]?.toLowerCase()
-    ) {
-      continue;
-    }
-    deduped.push(tok);
-  }
-  return deduped.join(" ");
-};
-
-const extractJsonObjectSafe = (parsed) => {
-  if (!parsed) return null;
-  if (typeof parsed === "object" && !Array.isArray(parsed)) {
-    return parsed.data && typeof parsed.data === "object" ? parsed.data : parsed;
-  }
-  if (typeof parsed === "string") {
-    const stripped = parsed
-      .replace(/^```json\s*/i, "")
-      .replace(/^```\s*/i, "")
-      .replace(/\s*```$/i, "")
-      .trim();
-    const start = stripped.indexOf("{");
-    const end = stripped.lastIndexOf("}");
-    if (start !== -1 && end !== -1 && end > start) {
-      try {
-        return JSON.parse(stripped.slice(start, end + 1));
-      } catch {
-        return null;
-      }
-    }
-  }
-  return null;
-};
-
-const evaluateAnswer = async (question, answer, viva, expectedAnswer = "") => {
-  const rawMax =
-    typeof getQuestionMaxScore === "function"
-      ? Number(getQuestionMaxScore(viva))
-      : Number(viva?.marks_per_question || viva?.question_marks || 10);
-
-  const questionMaxScore =
-    Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 10;
+const evaluateAnswer = async (
+  question,
+  answer,
+  viva,
+  options = {}
+) => {
+  const questionMaxScore = getQuestionMaxScoreSafe(viva);
 
   const mathsMode = isMathsSubject(viva);
   const sstMode = isSstSubject(viva);
 
+  const normalizedAnswer =
+    normalizeSpokenTranscriptForEval(answer);
+
+  const cleanAnswer = String(
+    normalizedAnswer || answer || ""
+  ).trim();
+
+  const isEmpty =
+    !cleanAnswer ||
+    cleanAnswer === "[No answer provided]";
+
+  const imageUrls = [
+    ...new Set([
+      ...(Array.isArray(options?.imageUrls)
+        ? options.imageUrls
+        : []),
+      ...(options?.imageUrl ? [options.imageUrl] : []),
+    ]),
+  ]
+    .filter((url) => {
+      try {
+        return new URL(url).protocol === "https:";
+      } catch {
+        return false;
+      }
+    })
+    .slice(0, 3);
+
+  if (isEmpty) {
+    return {
+      score: 0,
+      maxScore: questionMaxScore,
+      feedback: "No answer was recorded for this question.",
+      expectedAnswer: String(options?.expectedAnswer || "").trim(),
+      isCorrect: false,
+      requiresReview: false,
+    };
+  }
+
   const mathsRule = mathsMode
     ? `
-MATHEMATICS & SPOKEN MATH RULES:
-- Students speak mathematical expressions naturally through a microphone.
-- Interpret spoken mathematical terms using context:
-  "upon", "by", "over", "batta", "bata" can indicate division or fractions.
-  "into", "times", "guna" can indicate multiplication.
-  "square", "squared", "ka square" indicate power 2.
-  "cube" indicates power 3.
-  "root", "under root" indicate square root.
-  "theta", "theeta" = θ.
-  "pi", "pai" = π.
-  "alpha", "alfa" = α.
-  "beta", "beeta" = β.
-- Interpret the complete mathematical expression, not isolated words.
+MATHEMATICS RULES:
+- Interpret spoken mathematical expressions using context.
+- "upon", "by", "over", "batta", "bata" may indicate division or fractions.
+- "into", "times", "guna" may indicate multiplication.
+- "square" means power 2.
+- "cube" means power 3.
+- "root" or "under root" means square root.
+- Recognize theta as θ, pi as π, alpha as α and beta as β.
+- Accept mathematically equivalent expressions.
 - Do not guess unclear expressions.
-- Accept mathematically equivalent expressions and correct spoken notation.
-- Correct final answers can receive full marks without steps ONLY when steps are not explicitly required.
-- If the question asks to prove, derive, explain, or show steps, evaluate the required working separately.
-- If a student gives a correct intermediate calculation but an incorrect final answer, award partial marks for the correct work.
-- If the final answer is correct but the question explicitly requires steps, do not automatically award full marks.
+- A correct final answer may receive full marks if steps were not requested.
+- If steps are explicitly requested, evaluate the working too.
+- Award partial marks for correct intermediate steps even if the final answer is wrong.
 `
     : "";
 
   const sstRule = sstMode
     ? `
-SOCIAL SCIENCE (SST - HISTORY, CIVICS, GEOGRAPHY, ECONOMICS) RULES:
-- Evaluate against standard NCERT / school-level SST concepts for the student's class.
-- Recognize valid syllabus terms and spoken variants (e.g., "dynastic succession", "money and muscle power", "defection", "BRO" / "Border Roads Organisation", "print culture", "vernacular press", "social reform").
-- When a question asks for a challenge, cause, feature, or impact and the student names a real syllabus concept from that topic (even if not framed around the exact sub-angle), award proportional partial credit rather than 0, and note the missing sub-angle in feedback.
-- Distinguish genuine conceptual errors (e.g., wrong date, opposite fact) from incomplete oral phrasing or STT glitches.
+SOCIAL SCIENCE RULES:
+- Evaluate using standard school-level syllabus knowledge.
+- Accept valid syllabus terminology and equivalent expressions.
+- Recognize speech-to-text variations where the intended term is clear.
+- If the student gives a correct concept but misses the requested angle, award proportional partial credit.
+- Distinguish factual errors from incomplete oral phrasing.
 `
     : "";
 
-  const normalizedAnswer = normalizeSpokenTranscriptForEval(answer);
-  const cleanAns = String(normalizedAnswer || answer || "").trim();
-  const isEmpty = !cleanAns || cleanAns.startsWith("[");
+  const vocabularyRule = `
+VOCABULARY RULES:
+- Accept correct meanings in Hindi, English and Hinglish.
+- Accept Roman Hindi spelling variations.
+- Evaluate meaning, not exact wording.
+- A correct synonym or translation is sufficient for a simple word-meaning question.
+- Do not demand a full sentence for a simple meaning question.
+- For vocabulary questions, write expectedAnswer in Hindi meaning.
+- Feedback for vocabulary questions should also confirm the meaning in Hindi.
+`;
 
-  // Direct match against mapped picture expectedAnswer (e.g. procession, griddle, tongs)
-  const expectedClean = String(expectedAnswer || viva?.expected_answer || "").trim();
-  if (expectedClean && !isEmpty) {
-    const expLower = expectedClean.toLowerCase();
-    const ansLower = cleanAns.toLowerCase();
-    if (ansLower.includes(expLower) || expLower.includes(ansLower)) {
-      return {
-        score: questionMaxScore,
-        maxScore: questionMaxScore,
-        feedback: `Bahut achha! Aapne tasveer ko bilkul sahi "${expectedClean}" pehchana.`,
-        expectedAnswer: expectedClean,
-        isCorrect: true,
-        requiresReview: false,
-      };
-    }
-  }
+  const imageContext = imageUrls.length
+    ? `
+IMAGE CONTEXT:
+The original question includes one or more images.
+Inspect the provided image(s) before evaluating.
+Use the actual visual content to understand the question.
+Do not invent image details.
+If the image is unreadable or unavailable, set requiresReview to true.
+`
+    : "";
+
+  const referenceAnswer = String(
+    options?.expectedAnswer || ""
+  ).trim();
 
   const messages = [
     {
       role: "system",
       content: `
-You are a strict but warm, fair human school teacher conducting an oral viva across ALL subjects.
+You are a strict but fair school viva examiner.
+
 Evaluate the student's spoken answer out of ${questionMaxScore} marks.
 
-Your most important responsibility is to award marks fairly.
-A student MUST receive partial marks whenever they provide any relevant and correct information that answers part of the question.
+Your most important responsibility is to award marks fairly and accurately.
 
-SPEECH-TO-TEXT UNDERSTANDING RULES:
-1. The student's answer comes from browser Speech-to-Text (Hindi, Hinglish, Romanized Hindi, or English).
-2. Microphone transcripts may contain spelling mistakes, phonetic errors, incomplete words, repeated words, and missing punctuation.
-3. Interpret phonetic similarities using the question's context.
-4. NEVER penalize spelling, pronunciation, punctuation, or missing mathematical symbols when the intended answer is clearly correct.
-5. Do not assume an unclear transcript is correct; only flag requiresReview if genuinely ambiguous.
+STUDENT ANSWER:
+The answer may come from browser Speech-to-Text.
+It may contain English, Hindi, Hinglish, Romanized Hindi, pronunciation errors,
+incomplete words, repetitions and missing punctuation.
 
-QUESTION UNDERSTANDING & STRICT PARTIAL MARKING RULES:
-6. Read the COMPLETE question carefully before evaluating.
-7. Meaning and explanation: evaluate both separately EXCEPT for simple vocabulary word-meaning questions, where a direct Hindi/Hinglish/English meaning is enough.
-8. Award partial marks whenever part of the answer is correct.
-9. Award zero ONLY when blank, explicit "nahi pata / don't know", or completely unrelated.
-10. Keep feedback warm, natural, concise like a real human teacher (1–2 short sentences), and NEVER use the word "feedback".
+Do not penalize spelling or pronunciation when the intended meaning is clear.
+Do not assume unclear words are correct.
+If the transcript cannot be understood reliably, request manual review.
 
-21. VOCABULARY EVALUATION RULES:
-- Accept correct meanings in Hindi, English, and Hinglish.
-- Correct translations must receive full marks (${questionMaxScore}/${questionMaxScore}) and isCorrect: true.
-- Do NOT deduct marks for synonyms or short answers.
-- In vocabulary / word-meaning questions, ALWAYS write expectedAnswer strictly in Hindi (e.g., "चमकीला / Chamkila") and confirm the meaning in Hindi.
+QUESTION UNDERSTANDING:
+1. Read the complete question.
+2. Identify exactly what the student was asked.
+3. Identify every required component.
+4. Evaluate only what the question asks.
+5. Do not award marks merely because an answer is related to the subject.
 
-22. MATHEMATICS RULES:
+PARTIAL MARKING:
+1. Award marks for each relevant and correct component.
+2. Do not give zero when the student demonstrates relevant correct knowledge.
+3. A correct concept without explanation deserves partial marks if explanation was required.
+4. A correct definition without an example deserves definition marks.
+5. A correct example with an incomplete definition deserves example marks.
+6. For multi-part questions, assess each part separately.
+7. For calculations, award marks for correct working even if the final answer is incorrect.
+8. Do not award marks for missing or incorrect components.
+9. Do not award marks for unrelated facts or random subject-related terms.
+10. Do not award extra marks for repetition.
+
+ZERO MARKS:
+Give zero only when the answer is blank, explicitly says "I don't know",
+is entirely incorrect or unrelated, or contains no identifiable correct information.
+
+FACTUAL VALIDATION:
+- Use the student's class, subject, topic and school-level syllabus.
+- Accept academically valid alternative answers.
+- Do not invent facts, formulas, definitions or examples.
+- Do not mark a correct answer wrong because of different wording.
+- For Hindi Samas, recognize all six commonly taught types:
+  अव्ययीभाव, तत्पुरुष, कर्मधारय, द्वंद्व, द्विगु और बहुव्रीहि.
+- Accept valid examples even if they differ from your expected example.
+- A wrong example must not invalidate an otherwise correct definition.
+
+SPEECH RECOGNITION:
+- Interpret phonetic errors using the question's context.
+- Examples:
+  "abhi baat samaj" may mean अव्ययीभाव समास.
+  "tatv purush" may mean तत्पुरुष समास.
+  "bahuvri samaj" may mean बहुव्रीहि समास.
+  "commerdhariy" may mean कर्मधारय समास.
+  "money in muscle power" may mean money and muscle power.
+- These are examples, not forced replacements.
+- Never confuse similar-sounding but different answers.
+
+FEEDBACK:
+- Keep feedback natural, warm and concise.
+- Use 1–2 short sentences.
+- Describe only what the student actually answered.
+- Mention what was correct and what was missing or incorrect.
+- Never claim the student explained something they did not mention.
+- Do not use the word "feedback" inside the feedback message.
+
+EXPECTED ANSWER:
+- Provide a short, factually accurate model answer.
+- Include all essential parts required by the question.
+- Do not add unrelated explanations.
+- If a trusted reference answer is supplied, use it as guidance but verify its accuracy.
+
+SCORING:
+- Score proportionally according to the importance of each component.
+- A fully correct answer can receive full marks.
+- A partially correct answer must receive appropriate partial marks.
+- Do not use fixed percentage ranges for every question.
+- Do not give 8 or 9 marks when major components are missing.
+- Never give zero when relevant correct knowledge is demonstrated.
+- Keep score and correctness consistent.
+
+UNCERTAINTY:
+- If the transcript is genuinely unclear, set requiresReview to true.
+- Do not treat uncertainty as proof that the student is wrong.
+- Do not invent an answer to fill gaps.
+
+${vocabularyRule}
+
 ${mathsRule}
 
-23. SOCIAL SCIENCE (SST) RULES:
 ${sstRule}
 
-24. OUTPUT FORMAT:
+${imageContext}
+
+OUTPUT:
 Return ONLY valid JSON:
+
 {
   "score": 5,
-  "feedback": "Good effort, you got the main idea right; add an example next time.",
+  "feedback": "You correctly identified the concept, but the example is missing.",
   "expectedAnswer": "Short and accurate model answer.",
   "isCorrect": false,
   "requiresReview": false
 }
-`.trim(),
+
+No Markdown.
+No text outside JSON.
+      `.trim(),
     },
     {
       role: "user",
@@ -903,33 +1099,61 @@ Return ONLY valid JSON:
 Class: ${viva?.class_name || "N/A"}
 Subject: ${viva?.subject || "General"}
 Difficulty: ${viva?.difficulty || "Medium"}
-Maximum Marks: ${questionMaxScore}
-Expected Answer (if picture/key): ${expectedClean || "N/A"}
 
 Question:
 ${question}
 
-Student Spoken Transcript (Normalized):
+Task type:
+${options?.taskType || "text"}
+
+Image description from question generation:
+${options?.imageDescription || "Not provided"}
+
+Reference answer (internal evaluation guidance):
+${referenceAnswer || "No reference answer supplied. Independently determine the correct answer."}
+
+Maximum marks:
+${questionMaxScore}
+
+Student spoken transcript:
 ${normalizedAnswer || "[No answer provided]"}
 
-Return ONLY valid JSON.
-`.trim(),
+Evaluate the answer fairly using the complete question and any attached image.
+
+Return ONLY valid JSON:
+{
+  "score": 0,
+  "feedback": "",
+  "expectedAnswer": "",
+  "isCorrect": false,
+  "requiresReview": false
+}
+      `.trim(),
     },
   ];
 
   let result = null;
 
-  for (let retry = 0; retry < 2; retry++) {
-    try {
-      const content = await callGroq(messages, 900, true);
-      const parsed = parseAIResponse(content);
-      result = extractJsonObjectSafe(parsed) || extractJsonObjectSafe(content);
-      if (result && typeof result === "object" && Number.isFinite(Number(result.score))) {
-        break;
+  try {
+    const content = await callGroq(
+      messages,
+      1200,
+      true,
+      {
+        imageUrls,
       }
-    } catch (aiErr) {
-      console.error(`evaluateAnswer attempt ${retry + 1} failed:`, aiErr?.message);
-    }
+    );
+
+    const parsed = parseAIResponse(content);
+
+    result =
+      extractJsonObjectSafe(parsed) ||
+      extractJsonObjectSafe(content);
+  } catch (error) {
+    console.error(
+      "evaluateAnswer AI error:",
+      error?.message
+    );
   }
 
   if (
@@ -940,55 +1164,60 @@ Return ONLY valid JSON.
     return {
       score: 0,
       maxScore: questionMaxScore,
-      feedback: isEmpty
-        ? [
-            "No answer was recorded for this question.",
-            "Your response came through blank, so nothing could be graded.",
-            "I did not catch any answer for this question.",
-            "No voice or text reply was detected here.",
-          ][Math.floor(Math.random() * 4)]
-        : [
-            "Your answer could not be evaluated reliably and requires manual review.",
-            "Audio clarity was low, so this response is queued for manual review.",
-            "Could not verify this reply automatically; flagged for teacher review.",
-            "This response needs a quick manual check before final grading.",
-          ][Math.floor(Math.random() * 4)],
-      expectedAnswer: expectedClean || "",
+      feedback:
+        "Your answer could not be evaluated reliably and requires manual review.",
+      expectedAnswer: referenceAnswer,
       isCorrect: false,
-      requiresReview: !isEmpty,
+      requiresReview: true,
     };
   }
 
+  const rawScore = Number(result.score);
+
   const clampedScore = Math.min(
     questionMaxScore,
-    Math.max(0, Number(result.score))
+    Math.max(0, rawScore)
   );
 
-  const roundedScore = Math.round(clampedScore * 100) / 100;
-  const requiresReview = normalizeBoolean(result.requiresReview, false);
-  const isCorrect = normalizeBoolean(
-    result.isCorrect,
-    roundedScore >= questionMaxScore * 0.6
+  const roundedScore =
+    Math.round(clampedScore * 100) / 100;
+
+  const requiresReview = normalizeBoolean(
+    result.requiresReview,
+    false
   );
 
-  const cleanFeedback =
-    String(result.feedback || "")
-      .replace(/\bfeedbacks?\b/gi, "")
-      .replace(/\s{2,}/g, " ")
-      .trim() ||
-    (roundedScore > 0
-      ? "Good start—you answered part of the question well; try adding a little more detail."
-      : "No worries, let's try to focus on the exact question asked.");
+  // Keep correctness consistent with the awarded score.
+  const isCorrect =
+    roundedScore >= questionMaxScore * 0.6;
+
+  const cleanFeedback = String(
+    result.feedback || ""
+  )
+    .replace(/\bfeedbacks?\b/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
 
   return {
     score: roundedScore,
     maxScore: questionMaxScore,
-    feedback: cleanFeedback,
-    expectedAnswer: String(result.expectedAnswer || expectedClean || "").trim(),
-    isCorrect: roundedScore === 0 ? false : isCorrect,
+
+    feedback:
+      cleanFeedback ||
+      (roundedScore > 0
+        ? "You answered part of the question correctly. Complete the remaining points."
+        : "Try to understand the main requirement of the question."),
+
+    expectedAnswer: String(
+      result.expectedAnswer || referenceAnswer || ""
+    ).trim(),
+
+    isCorrect: roundedScore > 0 && isCorrect,
+
     requiresReview,
   };
 };
+
 // ===========================================================
 // 1. GET AVAILABLE VIVAS
 // ======================================================
